@@ -6,6 +6,7 @@ mod dflash2;
 mod direct_io_unix;
 mod gguf;
 mod gpu_ops;
+mod http;
 mod iq_tables;
 mod model;
 mod profiler;
@@ -100,6 +101,7 @@ USAGE:
   ferrous-llm info    --model <file.gguf>
   ferrous-llm tokenize --model <file.gguf> --prompt <TEXT> [--chat] [--think|--no-think] [--no-bos]
   ferrous-llm logits  --model <file.gguf> (--tokens <CSV> | --prompt <TEXT>) [OPTIONS]
+  ferrous-llm serve   --model <file.gguf> [--host 127.0.0.1] [--port 8080] [--ctx 2048]
 
 OPTIONS:
   --model <PATH>        Path to GGUF v2/v3 model file
@@ -122,6 +124,8 @@ OPTIONS:
   --runs <N>            Number of timed runs for `bench` (default: 2)
   --think / --no-think  Enable or suppress <think> reasoning block (when supported)
   --no-preload          Disable startup MoE cache pre-warming (for cold-start A/B tests)
+  --host <ADDR>         Bind address for `serve` (default: 127.0.0.1)
+  --port <PORT>         Port for `serve` (default: 8080)
   --cpu-only            Force tiered CPU/NVMe path for dense layers (testing)
 "#
     );
@@ -156,6 +160,8 @@ struct CliArgs {
     cpu_only: bool,
     think: Option<bool>,
     preload: bool,
+    host: String,
+    port: u16,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -200,6 +206,8 @@ fn parse_args() -> Result<CliArgs, String> {
         cpu_only: false,
         think: None,
         preload: true,
+        host: "127.0.0.1".to_string(),
+        port: 8080,
     };
 
     let mut temp_explicit = false;
@@ -241,6 +249,8 @@ fn parse_args() -> Result<CliArgs, String> {
             "--think" => { cli.think = Some(true); i += 1; }
             "--no-think" => { cli.think = Some(false); i += 1; }
             "--no-preload" => { cli.preload = false; i += 1; }
+            "--host" => { cli.host = next(i)?; i += 2; }
+            "--port" => { cli.port = next(i)?.parse().map_err(|_| "bad --port")?; i += 2; }
             other => return Err(format!("Unknown argument: {other}")),
         }
     }
@@ -257,6 +267,20 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     }
     Ok(cli)
+}
+
+/// `ferrous-llm serve --model <gguf> [--host] [--port] [--ctx]`
+///
+/// Serves GET /health and GET /v1/models on a zero-crate std::net HTTP/1.1
+/// listener. No CUDA context is created on this path (task 5 adds the
+/// inference endpoint, which will load the model). Ctrl+C stops the loop
+/// cleanly; the listener drop is the resource-release hook.
+fn cmd_serve(cli: &CliArgs) -> Result<(), String> {
+    // Validate the model path exists (cheap; task 5 will actually load it).
+    if !std::path::Path::new(&cli.model).exists() {
+        return Err(format!("model file not found: {}", cli.model));
+    }
+    http::serve(&cli.host, cli.port, &cli.model, cli.ctx)
 }
 
 fn cmd_info(model_path: &str) -> Result<(), String> {
@@ -363,6 +387,9 @@ fn run_main() -> Result<(), String> {
     }
     if cli.cmd == "tokenize" {
         return cmd_tokenize(&cli);
+    }
+    if cli.cmd == "serve" {
+        return cmd_serve(&cli);
     }
 
     let cuda = Arc::new(CudaContext::new(0)?);

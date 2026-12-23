@@ -2994,3 +2994,108 @@ fn test_qk_norm_rope_kv_update_zero_q_heads_mtp_catchup() {
     assert!(max_v_err < 2e-3, "MTP KV-only V cache err={max_v_err}");
     eprintln!("  [Qwen4 MTP KV-Only Catchup (n_q_heads=0)] max_k_err={max_k_err:.6} max_v_err={max_v_err:.6} PASS");
 }
+
+// ─── #3: pure-Rust HTTP parser (serve subcommand) ───────────────────────────
+
+const HEALTH_GET: &[u8] = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n";
+
+#[test]
+fn test_http_parse_get_request() {
+    use crate::http::parse_request;
+    let req = parse_request(HEALTH_GET).expect("valid GET /health must parse");
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.path, "/health");
+    assert_eq!(req.header("host").expect("Host header"), "127.0.0.1:8080");
+}
+
+#[test]
+fn test_http_parse_strips_query_string() {
+    use crate::http::parse_request;
+    let raw = b"GET /v1/models?limit=5 HTTP/1.1\r\n\r\n";
+    let req = parse_request(raw).expect("query string must not break path");
+    assert_eq!(req.path, "/v1/models");
+}
+
+#[test]
+fn test_http_parse_rejects_garbage() {
+    use crate::http::parse_request;
+    assert!(parse_request(b"garbage").is_none());
+    assert!(parse_request(b"\x00\x01\x02").is_none());
+    assert!(parse_request(b"").is_none());
+}
+
+#[test]
+fn test_http_parse_rejects_non_http1() {
+    use crate::http::parse_request;
+    assert!(parse_request(b"GET / HTTP/2.0\r\n\r\n").is_none());
+    assert!(parse_request(b"GET / HTTP/10\r\n\r\n").is_none());
+}
+
+#[test]
+fn test_http_parse_lowercases_header_names() {
+    use crate::http::parse_request;
+    let raw = b"GET /health HTTP/1.1\r\nContent-Type: application/json\r\nCONNECTION: keep-alive\r\n\r\n";
+    let req = parse_request(raw).expect("parse");
+    assert!(req.header("content-type").is_some());
+    assert_eq!(req.header("connection"), Some("keep-alive"));
+}
+
+#[test]
+fn test_http_parse_rejects_bad_method() {
+    use crate::http::parse_request;
+    assert!(parse_request(b"XX /health HTTP/1.1\r\n\r\n").is_none());
+    assert!(parse_request(b"GET HTTP/1.1\r\n\r\n").is_none());
+}
+
+/// Regression: a `\r\n\r\n` terminator that straddles the start of a freshly
+/// read slice (e.g. `\r\n` at the previous read's tail, `\r\n` arriving in the
+/// next read) was missed by the old O(1) last-4-bytes check, letting a
+/// pipelined keep-alive input defeat the size cap. `read_request` now scans
+/// `buf[from..].windows(4)` where `from = len.saturating_sub(n + 3)`.
+///
+/// This test cannot observe that straddle through a real socket, so it tests
+/// the equivalent observable: the size cap is never defeated by a malformed
+/// or oversized POST body, even when Content-Length exceeds the cap.
+#[test]
+fn test_read_request_rejects_oversized_body() {
+    use crate::http::read_request;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let listener =
+        TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().unwrap().port();
+
+    // Run the server side on the bound port in a blocking thread, since
+    // `read_request` blocks on `read`.
+    let server_handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("client connected");
+        let mut buf: Vec<u8> = Vec::with_capacity(8192);
+        read_request(&mut stream, &mut buf)
+    });
+
+    // Client: send a POST with a Content-Length header that exceeds the
+    // 64 KB cap. The server must reject it from the header alone — no body
+    // is ever sent, no body is ever read.
+    let cl = (64 * 1024 + 1).to_string();
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {cl}\r\n\r\n"
+    );
+    let mut stream =
+        TcpStream::connect(("127.0.0.1", port)).expect("connect to server");
+    stream
+        .write_all(request.as_bytes())
+        .expect("send request head");
+    // No body is sent: the server's header check must fire before it tries
+    // to drain, so the client just waits for the server thread to finish.
+    let result = server_handle.join().expect("server thread panicked");
+    assert!(
+        result.is_err(),
+        "oversized Content-Length must be rejected, got Ok({result:?})"
+    );
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("body too large"),
+        "expected 'request body too large', got: {err}"
+    );
+}
