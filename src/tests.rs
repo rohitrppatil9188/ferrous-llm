@@ -1,15 +1,29 @@
+#[cfg(not(ferrous_no_cuda))]
 use std::sync::Arc;
 
+#[cfg(not(ferrous_no_cuda))]
 use crate::cuda::{CudaContext, GpuBuf, MappedPinnedBuf};
+#[cfg(not(ferrous_no_cuda))]
 use crate::gpu_ops::{GpuKernels, MoeDownArgs16, MoeGateUpArgs16, MoeIndirectCtrl};
+#[cfg(not(ferrous_no_cuda))]
 use crate::model::{ModelArch, ModelConfig, cpu_apply_rope_head, cpu_gqa_attention_head};
+#[cfg(not(ferrous_no_cuda))]
 use crate::quant::{
-    CpuPool, CpuQ8Block, GgmlType, KVALUES_MXFP4, dequantize_row, detect_avx512_vnni,
-    e8m0_to_f32_half, f16_to_f32, f32_slice_to_f16_fast, f32_to_f16, quantize_f32_to_cpu_q8,
-    vec_dot_quant_2row_b1_dispatched,
+    CpuPool, CpuQ8Block, dequantize_row, detect_avx512_vnni, f32_slice_to_f16_fast,
+    quantize_f32_to_cpu_q8, vec_dot_quant_2row_b1_dispatched,
 };
+#[cfg(ferrous_no_cuda)]
+use crate::quant::e8m0_to_f32_half;
+use crate::quant::{GgmlType, f16_to_f32, f32_to_f16};
+#[cfg(ferrous_no_cuda)]
+use crate::quant::KVALUES_MXFP4;
+#[cfg(ferrous_no_cuda)]
 use crate::spec::propose_ngram;
-use crate::tiered::{DirectNvmeReader, DirectReadRaw, DirectReadReq, ExpertKey, RamExpertCache};
+#[cfg(ferrous_no_cuda)]
+use crate::tiered::DirectNvmeReader;
+#[cfg(ferrous_no_cuda)]
+use crate::tiered::{DirectReadRaw, DirectReadReq, ExpertKey};
+use crate::tiered::RamExpertCache;
 
 fn pseudo_rng(seed: &mut u64) -> f32 {
     let mut x = *seed;
@@ -100,6 +114,7 @@ fn make_random_quant_row(ty: GgmlType, k: usize, seed: &mut u64) -> Vec<u8> {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_all_quant_cpu_and_cuda_vs_fp32_ref() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -281,6 +296,7 @@ fn test_all_quant_cpu_and_cuda_vs_fp32_ref() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_cuda_rmsnorm_rope_gqa_attention_and_sinks() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -468,6 +484,7 @@ fn test_tiered_lru_direct_nvme_and_ngram_spec() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_cuda_swiglu_oai_shortconv_and_moe_routing() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -539,6 +556,7 @@ fn test_cuda_swiglu_oai_shortconv_and_moe_routing() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_cuda_batched_moe_q2k_q3k_vs_fp32_ref() {
     // Validates the 3-launch batched GPU MoE pipeline (Q2_K gate/up + SwiGLU+Q8_1 + Q3_K down-add)
     // specifically at K_effn=768 (nb_k=3, odd superblock count!) and B=3 multi-token speculative batch!
@@ -696,6 +714,7 @@ fn test_cuda_batched_moe_q2k_q3k_vs_fp32_ref() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_cpu_vs_gpu_rope_and_f16c_gqa_parity() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -802,6 +821,7 @@ fn test_cpu_vs_gpu_rope_and_f16c_gqa_parity() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_wave7a_fused_attn_indirect_moe_and_2row_vnni() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -1088,6 +1108,7 @@ fn test_wave7a_fused_attn_indirect_moe_and_2row_vnni() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_qwen4_hc_gdn_ple_shexp_mtp_vs_fp32_ref() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -1433,6 +1454,7 @@ fn test_qwen4_hc_gdn_ple_shexp_mtp_vs_fp32_ref() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_qwen4_fullattn_hd256_q8_0_q5k_and_shexp_vs_fp32_ref() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -1743,6 +1765,7 @@ fn test_qwen4_fullattn_hd256_q8_0_q5k_and_shexp_vs_fp32_ref() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_strict_exact_q8_1_cpu_vs_gpu_parity() {
     use crate::quant::vec_dot_quant_multi_dispatched;
 
@@ -2176,6 +2199,7 @@ fn test_sampler_unique_repeat_penalty_and_determinism() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_cpu_gpu_q8_1_quantizer_rounding_parity() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -2213,6 +2237,7 @@ fn test_cpu_gpu_q8_1_quantizer_rounding_parity() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_gemma2_gemma3_and_phi4_cuda_primitives() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -2462,6 +2487,7 @@ fn test_gemma2_gemma3_and_phi4_cuda_primitives() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_qwen35_silu_gdn_norm_and_pack_ba() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -2534,6 +2560,7 @@ fn test_qwen35_silu_gdn_norm_and_pack_ba() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_deepseek2_mla_absorbed_vs_unabsorbed_and_routing() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -2647,6 +2674,7 @@ fn test_deepseek2_mla_absorbed_vs_unabsorbed_and_routing() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_corrupted_truncated_unsupported_and_mmproj_gguf_rejection() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -2908,6 +2936,7 @@ fn test_new_quants_independent_bit_vectors() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_qk_norm_rope_kv_update_zero_q_heads_mtp_catchup() {
     // Regression test for Qwen4 MTP KV-only catchup (`n_q_heads == 0, q == 0, q_norm_w == 0`).
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
@@ -2993,4 +3022,521 @@ fn test_qk_norm_rope_kv_update_zero_q_heads_mtp_catchup() {
     assert!(max_k_err < 3e-3, "MTP KV-only K cache err={max_k_err}");
     assert!(max_v_err < 2e-3, "MTP KV-only V cache err={max_v_err}");
     eprintln!("  [Qwen4 MTP KV-Only Catchup (n_q_heads=0)] max_k_err={max_k_err:.6} max_v_err={max_v_err:.6} PASS");
+}
+
+// ─── #3: pure-Rust HTTP parser (serve subcommand) ───────────────────────────
+
+const HEALTH_GET: &[u8] = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n";
+
+#[test]
+fn test_http_parse_get_request() {
+    use crate::http::parse_request;
+    let req = parse_request(HEALTH_GET).expect("valid GET /health must parse");
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.path, "/health");
+    assert_eq!(req.header("host").expect("Host header"), "127.0.0.1:8080");
+}
+
+#[test]
+fn test_http_parse_strips_query_string() {
+    use crate::http::parse_request;
+    let raw = b"GET /v1/models?limit=5 HTTP/1.1\r\n\r\n";
+    let req = parse_request(raw).expect("query string must not break path");
+    assert_eq!(req.path, "/v1/models");
+}
+
+#[test]
+fn test_http_parse_rejects_garbage() {
+    use crate::http::parse_request;
+    assert!(parse_request(b"garbage").is_none());
+    assert!(parse_request(b"\x00\x01\x02").is_none());
+    assert!(parse_request(b"").is_none());
+}
+
+#[test]
+fn test_http_parse_rejects_non_http1() {
+    use crate::http::parse_request;
+    assert!(parse_request(b"GET / HTTP/2.0\r\n\r\n").is_none());
+    assert!(parse_request(b"GET / HTTP/10\r\n\r\n").is_none());
+}
+
+#[test]
+fn test_http_parse_lowercases_header_names() {
+    use crate::http::parse_request;
+    let raw = b"GET /health HTTP/1.1\r\nContent-Type: application/json\r\nCONNECTION: keep-alive\r\n\r\n";
+    let req = parse_request(raw).expect("parse");
+    assert!(req.header("content-type").is_some());
+    assert_eq!(req.header("connection"), Some("keep-alive"));
+}
+
+#[test]
+fn test_http_parse_rejects_bad_method() {
+    use crate::http::parse_request;
+    assert!(parse_request(b"XX /health HTTP/1.1\r\n\r\n").is_none());
+    assert!(parse_request(b"GET HTTP/1.1\r\n\r\n").is_none());
+}
+
+/// Regression: a `\r\n\r\n` terminator that straddles the start of a freshly
+/// read slice (e.g. `\r\n` at the previous read's tail, `\r\n` arriving in the
+/// next read) was missed by the old O(1) last-4-bytes check, letting a
+/// pipelined keep-alive input defeat the size cap. `read_request` now scans
+/// `buf[from..].windows(4)` where `from = len.saturating_sub(n + 3)`.
+///
+/// This test cannot observe that straddle through a real socket, so it tests
+/// the equivalent observable: the size cap is never defeated by a malformed
+/// or oversized POST body, even when Content-Length exceeds the cap.
+#[test]
+fn test_read_request_rejects_oversized_body() {
+    use crate::http::read_request;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+
+    let listener =
+        TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().unwrap().port();
+
+    // Run the server side on the bound port in a blocking thread, since
+    // `read_request` blocks on `read`.
+    let server_handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("client connected");
+        let mut buf: Vec<u8> = Vec::with_capacity(8192);
+        read_request(&mut stream, &mut buf)
+    });
+
+    // Client: send a POST with a Content-Length header that exceeds the
+    // 64 KB cap. The server must reject it from the header alone — no body
+    // is ever sent, no body is ever read.
+    let cl = (64 * 1024 + 1).to_string();
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {cl}\r\n\r\n"
+    );
+    let mut stream =
+        TcpStream::connect(("127.0.0.1", port)).expect("connect to server");
+    stream
+        .write_all(request.as_bytes())
+        .expect("send request head");
+    // No body is sent: the server's header check must fire before it tries
+    // to drain, so the client just waits for the server thread to finish.
+    let result = server_handle.join().expect("server thread panicked");
+    assert!(
+        result.is_err(),
+        "oversized Content-Length must be rejected, got Ok({result:?})"
+    );
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("body too large"),
+        "expected 'request body too large', got: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Task 5: #4 — /v1/chat/completions + SSE streaming
+//
+// Pure-Rust JSON (crate::json), chat-request validation (crate::http), and
+// response shaping. No model file, no GPU — every test here runs with
+// `--no-default-features`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_json_parse_object_roundtrip() {
+    let text = r#"{"a":1,"b":[true,null,"hi"],"c":{"d":1.5e2}}"#;
+    let v = crate::json::parse(text.as_bytes()).expect("parse");
+    let s = crate::json::to_string(&v);
+    let v2 = crate::json::parse(s.as_bytes()).expect("re-parse");
+    assert_eq!(crate::json::to_string(&v), crate::json::to_string(&v2));
+}
+
+#[test]
+fn test_json_parse_numbers() {
+    for (text, expected) in [
+        ("-0.001e-2", -0.00001_f64),
+        ("123456", 123456_f64),
+        ("3.14", 3.14_f64),
+    ] {
+        let v = crate::json::parse(text.as_bytes()).expect(&format!("parse {text}"));
+        assert_eq!(v.as_f64(), Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn test_json_parse_unicode_escapes() {
+    let v = crate::json::parse(r#"{"s":"\u0041\u00e9"}"#.as_bytes())
+        .expect("parse");
+    assert_eq!(v.get("s").and_then(|x| x.as_str()), Some("A\u{e9}"));
+}
+
+#[test]
+fn test_json_parse_rejects_truncated_array() {
+    assert!(crate::json::parse(b"[1,2,").is_err());
+}
+
+#[test]
+fn test_json_parse_rejects_bad_escape() {
+    assert!(crate::json::parse(br#"{"s":"abc\q"}"#).is_err());
+}
+
+#[test]
+fn test_json_parse_rejects_unknown_control_char() {
+    assert!(crate::json::parse(b"\"ab\n\"").is_err());
+}
+
+#[test]
+fn test_json_parse_rejects_trailing_junk() {
+    assert!(crate::json::parse(b"{} extra").is_err());
+}
+
+#[test]
+fn test_json_parse_accepts_trailing_whitespace() {
+    assert!(crate::json::parse(b"{} \n\t").is_ok());
+}
+
+#[test]
+fn test_json_parse_rejects_deep_nesting() {
+    let deep = "[".repeat(60_000) + &"]".repeat(60_000);
+    assert!(crate::json::parse(deep.as_bytes()).is_err());
+}
+
+#[test]
+fn test_json_parse_ignores_whitespace_between_tokens() {
+    let v = crate::json::parse(b" { \"a\" : 1 } ").expect("parse");
+    assert_eq!(v.get("a").and_then(|x| x.as_f64()), Some(1.0));
+}
+
+#[test]
+fn test_json_serialize_escaping() {
+    let s = crate::json::to_string(&crate::json::Value::String("a\"b\n".into()));
+    assert_eq!(s, r#""a\"b\n""#);
+}
+
+#[test]
+fn test_json_object_preserves_insertion_order() {
+    let text = r#"{"z":1,"a":2,"m":3}"#;
+    let v = crate::json::parse(text.as_bytes()).expect("parse");
+    assert_eq!(crate::json::to_string(&v), r#"{"z":1,"a":2,"m":3}"#);
+}
+
+#[test]
+fn test_chat_request_rejects_malformed_json() {
+    let req = crate::http::Request {
+        method: "POST".into(),
+        path: "/v1/chat/completions".into(),
+        headers: Vec::new(),
+        body: b"{bad json".to_vec(),
+    };
+    let (status, reason, body, _) = crate::http::route(&req, "test", 0);
+    assert_eq!(status, 400, "{reason}: {body}");
+    assert!(body.contains("json"), "{body}");
+}
+
+#[test]
+fn test_chat_request_rejects_missing_messages() {
+    let req = crate::http::Request {
+        method: "POST".into(),
+        path: "/v1/chat/completions".into(),
+        headers: Vec::new(),
+        body: br#"{"temperature":1.0}"#.to_vec(),
+    };
+    let (status, reason, body, _) = crate::http::route(&req, "test", 0);
+    assert_eq!(status, 400, "{reason}: {body}");
+    assert!(body.contains("messages"), "{body}");
+}
+
+#[test]
+fn test_chat_request_rejects_bad_message_shape() {
+    let req = crate::http::Request {
+        method: "POST".into(),
+        path: "/v1/chat/completions".into(),
+        headers: Vec::new(),
+        body: br#"{"messages":[{"role":"user"}]}"#.to_vec(),
+    };
+    let (status, reason, body, _) = crate::http::route(&req, "test", 0);
+    assert_eq!(status, 400, "{reason}: {body}");
+    assert!(body.contains("content"), "{body}");
+}
+
+#[test]
+fn test_chat_request_defaults_stream_false() {
+    let req = crate::http::Request {
+        method: "POST".into(),
+        path: "/v1/chat/completions".into(),
+        headers: Vec::new(),
+        body: br#"{"messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+    };
+    let cr =
+        crate::http::parse_chat_request(&req).expect("parse_chat_request");
+    assert!(!cr.stream);
+    assert_eq!(cr.temperature, 1.0);
+    assert_eq!(cr.top_p, 0.9);
+    assert_eq!(cr.top_k, 40);
+    assert!(cr.max_tokens.is_none());
+    assert!(cr.stop.is_empty());
+    assert_eq!(cr.seed, 42);
+    let m = &cr.messages[0];
+    assert_eq!(m.role, "user");
+    assert_eq!(m.content, "hi");
+    assert!(cr.system.is_none());
+}
+
+#[test]
+fn test_chat_request_reads_all_params() {
+    let req = crate::http::Request {
+        method: "POST".into(),
+        path: "/v1/chat/completions".into(),
+        headers: Vec::new(),
+        body: br#"{"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"temperature":0.5,"top_p":0.8,"top_k":50,"max_tokens":7,"stop":["END","STOP"],"seed":1234,"stream":true}"#
+            .to_vec(),
+    };
+    let cr =
+        crate::http::parse_chat_request(&req).expect("parse_chat_request");
+    assert!(cr.stream);
+    assert_eq!(cr.temperature, 0.5);
+    assert_eq!(cr.top_p, 0.8);
+    assert_eq!(cr.top_k, 50);
+    assert_eq!(cr.max_tokens, Some(7));
+    assert_eq!(cr.stop, vec!["END", "STOP"]);
+    assert_eq!(cr.seed, 1234);
+    assert_eq!(cr.system, Some("be brief".to_string()));
+    assert_eq!(cr.messages.len(), 1);
+    assert_eq!(cr.messages[0].role, "user");
+}
+
+#[test]
+fn test_chat_response_body_shape() {
+    let body = crate::http::chat_response_body(
+        "ferrous-llm-test",
+        "hello world",
+        5,
+        7,
+        "stop",
+    );
+    let v = crate::json::parse(body.as_bytes()).expect("body is json");
+    assert_eq!(
+        v.get("choices").and_then(|c| c.get("0")).and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content")).and_then(|x| x.as_str()),
+        Some("hello world")
+    );
+    assert_eq!(
+        v.get("usage").and_then(|u| u.get("total_tokens")).and_then(|x| x.as_f64()),
+        Some(12.0)
+    );
+    assert_eq!(
+        v.get("choices").and_then(|c| c.get("0")).and_then(|c| c.get("finish_reason"))
+            .and_then(|x| x.as_str()),
+        Some("stop")
+    );
+    assert!(body.contains("ferrous-llm-test"));
+}
+
+#[test]
+fn test_chat_stream_chunk_shape() {
+    let first = crate::http::chat_stream_chunk(
+        "ferrous-llm-test",
+        Some("hello"),
+        None,
+    );
+    let v = crate::json::parse(first.as_bytes()).expect("chunk is json");
+    assert_eq!(
+        v.get("choices").and_then(|c| c.get("0")).and_then(|c| c.get("delta"))
+            .and_then(|d| d.get("content")).and_then(|x| x.as_str()),
+        Some("hello")
+    );
+    let last =
+        crate::http::chat_stream_chunk("ferrous-llm-test", None, Some("stop"));
+    let v = crate::json::parse(last.as_bytes()).expect("final chunk is json");
+    assert_eq!(
+        v.get("choices").and_then(|c| c.get("0")).and_then(|c| c.get("finish_reason"))
+            .and_then(|x| x.as_str()),
+        Some("stop")
+    );
+}
+
+#[test]
+fn test_prefix_reuse_len_kv_vs_recurrent() {
+    use crate::http::prefix_reuse_len;
+
+    // Pure KV-attention: longest matching prefix strictly shorter than incoming.
+    assert_eq!(prefix_reuse_len(&[1, 2, 3, 4], &[1, 2, 3, 4, 5], false), 4);
+    assert_eq!(prefix_reuse_len(&[1, 2, 9, 9], &[1, 2, 3, 4], false), 2);
+    // Identical prompts keep len-1 so at least 1 delta token runs through forward.
+    assert_eq!(prefix_reuse_len(&[1, 2, 3], &[1, 2, 3], false), 2);
+    assert_eq!(prefix_reuse_len(&[], &[1, 2, 3], false), 0);
+
+    // Recurrent (GDN / ShortConv): only reuse on strict extension, else reset to 0.
+    assert_eq!(prefix_reuse_len(&[1, 2, 3], &[1, 2, 3, 4, 5], true), 3);
+    assert_eq!(prefix_reuse_len(&[1, 2, 9], &[1, 2, 3, 4], true), 0);
+    assert_eq!(prefix_reuse_len(&[1, 2, 3], &[1, 2, 3], true), 0);
+}
+
+#[test]
+fn test_request_queue_bounded_backpressure() {
+    use crate::http::RequestQueue;
+    use std::sync::Arc;
+
+    let q = Arc::new(RequestQueue::new(2));
+    let t1 = q.acquire().expect("slot 1");
+    assert_eq!(q.counts(), (1, 0));
+
+    let q2 = Arc::clone(&q);
+    let waiter = std::thread::spawn(move || {
+        let _t2 = q2.acquire().expect("slot 2 waits then acquires");
+    });
+
+    // Give waiter thread a moment to enter the FIFO queue.
+    for _ in 0..50 {
+        if q.counts() == (1, 1) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(q.counts(), (1, 1));
+    // Third concurrent request exceeds max_depth=2 -> rejected immediately.
+    assert!(q.acquire().is_err());
+
+    drop(t1);
+    waiter.join().expect("waiter finished");
+    assert_eq!(q.counts(), (0, 0));
+}
+
+#[test]
+fn test_serve_post_chat_sse_stream_end_to_end() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().unwrap().port();
+
+    let server_handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("client connected");
+        crate::http::handle_post_chat(&mut stream, "ferrous-llm-test", 4096)
+    });
+
+    let body = br#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+    let cl = body.len();
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {cl}\r\n\r\n"
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .write_all(request.as_bytes())
+        .and_then(|_| stream.write_all(body))
+        .expect("send sse request");
+
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("read sse response");
+    server_handle
+        .join()
+        .expect("server thread panicked")
+        .expect("sse handler ok");
+
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "got: {response}");
+    assert!(response.contains("Content-Type: text/event-stream"), "got: {response}");
+    assert!(response.contains("data: [DONE]\n\n"), "got: {response}");
+}
+
+#[test]
+fn test_chat_request_503_when_backend_absent() {
+    // With no inference backend registered, POST /v1/chat/completions is
+    // still a known route (validation works) but generation is refused:
+    // route() must say so in the response body.
+    let req = crate::http::Request {
+        method: "POST".into(),
+        path: "/v1/chat/completions".into(),
+        headers: Vec::new(),
+        body: br#"{"messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+    };
+    let (status, reason, body, _) = crate::http::route(&req, "test", 0);
+    assert_eq!(status, 503, "{reason}: {body}");
+    assert!(body.contains("unavailable"), "{body}");
+}
+
+#[test]
+fn test_serve_post_chat_malformed_json_end_to_end() {
+    use std::io::Read;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+
+    let listener =
+        TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().unwrap().port();
+
+    let server_handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("client connected");
+        crate::http::handle_post_chat(&mut stream, "ferrous-llm-test", 4096)
+    });
+
+    let body = b"{not json";
+    let cl = body.len();
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {cl}\r\n\r\n",
+    );
+    let mut stream =
+        TcpStream::connect(("127.0.0.1", port)).expect("connect to server");
+    stream
+        .write_all(request.as_bytes())
+        .and_then(|_| stream.write_all(body))
+        .expect("send request");
+
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("read response");
+    let err = server_handle
+        .join()
+        .expect("server thread panicked")
+        .unwrap_err();
+    let _ = err; // handle_post_chat returns Err on client-side faults; the
+                 // response text carries the 400.
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "expected 400, got: {response}"
+    );
+    assert!(
+        response.contains("\"error\""),
+        "expected an error object, got: {response}"
+    );
+}
+
+#[test]
+fn test_serve_post_chat_success_end_to_end() {
+    use std::io::Read;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+
+    let listener =
+        TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().unwrap().port();
+
+    let server_handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("client connected");
+        crate::http::handle_post_chat(&mut stream, "ferrous-llm-test", 4096)
+    });
+
+    let body = br#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":2}"#;
+    let cl = body.len();
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {cl}\r\n\r\n",
+    );
+    let mut stream =
+        TcpStream::connect(("127.0.0.1", port)).expect("connect to server");
+    stream
+        .write_all(request.as_bytes())
+        .and_then(|_| stream.write_all(body))
+        .expect("send request");
+
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("read response");
+    server_handle
+        .join()
+        .expect("server thread panicked")
+        .expect("handle_post_chat succeeded");
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "expected 200, got: {response}"
+    );
+    assert!(
+        response.contains("\"choices\""),
+        "expected choices, got: {response}"
+    );
 }
