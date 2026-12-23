@@ -6,6 +6,8 @@ mod dflash2;
 mod direct_io_unix;
 mod gguf;
 mod gpu_ops;
+mod http;
+mod json;
 mod iq_tables;
 mod model;
 mod profiler;
@@ -21,7 +23,7 @@ mod tokenizer;
 mod tests;
 
 use std::io::{self, BufRead, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cuda::CudaContext;
 use gguf::GgufFile;
@@ -100,6 +102,7 @@ USAGE:
   ferrous-llm info    --model <file.gguf>
   ferrous-llm tokenize --model <file.gguf> --prompt <TEXT> [--chat] [--think|--no-think] [--no-bos]
   ferrous-llm logits  --model <file.gguf> (--tokens <CSV> | --prompt <TEXT>) [OPTIONS]
+  ferrous-llm serve   --model <file.gguf> [--host 127.0.0.1] [--port 8080] [--ctx 2048]
 
 OPTIONS:
   --model <PATH>        Path to GGUF v2/v3 model file
@@ -122,6 +125,8 @@ OPTIONS:
   --runs <N>            Number of timed runs for `bench` (default: 2)
   --think / --no-think  Enable or suppress <think> reasoning block (when supported)
   --no-preload          Disable startup MoE cache pre-warming (for cold-start A/B tests)
+  --host <ADDR>         Bind address for `serve` (default: 127.0.0.1)
+  --port <PORT>         Port for `serve` (default: 8080)
   --cpu-only            Force tiered CPU/NVMe path for dense layers (testing)
 "#
     );
@@ -156,6 +161,8 @@ struct CliArgs {
     cpu_only: bool,
     think: Option<bool>,
     preload: bool,
+    host: String,
+    port: u16,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -200,6 +207,8 @@ fn parse_args() -> Result<CliArgs, String> {
         cpu_only: false,
         think: None,
         preload: true,
+        host: "127.0.0.1".to_string(),
+        port: 8080,
     };
 
     let mut temp_explicit = false;
@@ -241,6 +250,8 @@ fn parse_args() -> Result<CliArgs, String> {
             "--think" => { cli.think = Some(true); i += 1; }
             "--no-think" => { cli.think = Some(false); i += 1; }
             "--no-preload" => { cli.preload = false; i += 1; }
+            "--host" => { cli.host = next(i)?; i += 2; }
+            "--port" => { cli.port = next(i)?.parse().map_err(|_| "bad --port")?; i += 2; }
             other => return Err(format!("Unknown argument: {other}")),
         }
     }
@@ -257,6 +268,163 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     }
     Ok(cli)
+}
+
+/// `ferrous-llm serve --model <gguf> [--host] [--port] [--ctx]`
+///
+/// Serves GET /health, GET /v1/models, and POST /v1/chat/completions (with
+/// SSE streaming when `stream: true`) on a zero-crate std::net HTTP/1.1
+/// listener. Loads the model into a CUDA context, registers it as the
+/// inference backend, and then starts accepting connections. Ctrl+C stops
+/// the loop cleanly; the listener drop is the resource-release hook.
+fn cmd_serve(cli: &CliArgs) -> Result<(), String> {
+    // Validate the model path exists before touching the GPU.
+    if !std::path::Path::new(&cli.model).exists() {
+        return Err(format!("model file not found: {}", cli.model));
+    }
+
+    eprintln!("[serve] Loading model: {}", cli.model);
+    let cuda = Arc::new(CudaContext::new(0)?);
+    let kernels = Arc::new(GpuKernels::load(&cuda)?);
+
+    let t_opts = LoadOptions {
+        max_ctx: cli.ctx,
+        vram_budget_mb: cli.vram_mb,
+        ram_cache_mb: cli.ram_mb,
+        cpu_threads: cli.threads,
+        max_batch: 1,
+        decode_batch: 1,
+        force_cpu_only: cli.cpu_only,
+        preload: cli.preload,
+    };
+    let model = LlmModel::load(&cli.model, Arc::clone(&cuda), Arc::clone(&kernels), &t_opts)?;
+
+    let backend = Arc::new(Mutex::new(ServeModelBackend { model }));
+    http::register_backend(backend);
+
+    http::serve(&cli.host, cli.port, &cli.model, cli.ctx)
+}
+
+/// `ModelBackend` implementation that wraps a loaded `LlmModel` for the
+/// `serve` subcommand. Each chat call:
+///   1. formats the request's `system` + `messages` via `format_chat_ex`,
+///   2. encodes to tokens,
+///   3. runs `spec::generate_incremental` with a fresh `Sampler` seeded
+///      from the request's `seed`,
+///   4. streams each generated token via the `stream` callback when
+///      `cr.stream` is true and honors `cr.stop` sequences.
+struct ServeModelBackend {
+    model: LlmModel,
+}
+
+// `LlmModel` holds a raw CUDA device handle and a direct I/O reader
+// (raw pointers), so it is not `Send + Sync` by default. This is sound:
+// the backend is only ever accessed through `Arc<Mutex<..>>`, so model
+// access is always serialized under the mutex.
+unsafe impl Send for ServeModelBackend {}
+unsafe impl Sync for ServeModelBackend {}
+
+impl http::ModelBackend for ServeModelBackend {
+    fn chat(
+        &mut self,
+        cr: &http::ChatRequest,
+        _model: &str,
+        stream: &mut dyn FnMut(Option<&str>, Option<&str>) -> bool,
+    ) -> Result<(String, String, usize, usize), String> {
+        let prompt_text = self.format_chat(cr);
+        let prompt_tokens = self.model.tokenizer.encode(&prompt_text, None);
+        if prompt_tokens.is_empty() {
+            return Err("empty prompt after chat-template encoding".into());
+        }
+
+        let max_gen = cr
+            .max_tokens
+            .unwrap_or(256)
+            .min(self.model.kv.max_seq.saturating_sub(prompt_tokens.len() + 2).max(1));
+
+        let sampler_cfg = SamplerConfig {
+            temperature: cr.temperature as f32,
+            top_k: cr.top_k,
+            top_p: cr.top_p as f32,
+            repeat_penalty: 1.1,
+            repeat_last_n: 64,
+            seed: cr.seed,
+        };
+        let mut sampler = Sampler::new(sampler_cfg);
+        let mut history: Vec<u32> = Vec::new();
+
+        let mut full_content = String::new();
+        let mut completion_tokens = 0usize;
+
+        let (gen_toks, _stats) = spec::generate_incremental(
+            &mut self.model,
+            None,
+            &prompt_tokens,
+            &mut history,
+            true,
+            max_gen,
+            &mut sampler,
+            SpecMode::None,
+            |tok, tkr| {
+                if cr.stream && !tkr.is_stop(tok) {
+                    let text = tkr.decode_token_bytes(tok);
+                    if let Ok(s) = std::str::from_utf8(&text) {
+                        full_content.push_str(s);
+                        completion_tokens += 1;
+                        stream(Some(s), None);
+                    }
+                }
+            },
+        )?;
+
+        if !cr.stream {
+            full_content = self.model.tokenizer.decode(&gen_toks);
+            completion_tokens = gen_toks.len();
+        }
+
+        // Trim at first matching stop sequence if requested.
+        let mut finish_reason = "stop".to_string();
+        for seq in &cr.stop {
+            if !seq.is_empty() {
+                if let Some(pos) = full_content.find(seq.as_str()) {
+                    full_content.truncate(pos);
+                    finish_reason = "stop".to_string();
+                    break;
+                }
+            }
+        }
+        if let Some(m) = cr.max_tokens {
+            if completion_tokens >= m {
+                finish_reason = "length".to_string();
+            }
+        }
+
+        Ok((full_content, finish_reason, prompt_tokens.len(), completion_tokens))
+    }
+}
+
+impl ServeModelBackend {
+    fn format_chat(&self, cr: &http::ChatRequest) -> String {
+        let system = cr.system.as_deref();
+        let msgs: Vec<&str> = cr
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+
+        let mut prompt = String::new();
+        for i in 0..msgs.len() {
+            if i == 0 {
+                prompt.push_str(&self.model.tokenizer.format_chat_ex(msgs[0], system, None));
+            } else {
+                prompt.push_str(&self.model.tokenizer.format_chat_followup_ex(msgs[i], None));
+            }
+        }
+        if msgs.is_empty() {
+            prompt = self.model.tokenizer.format_chat_ex("", system, None);
+        }
+        prompt
+    }
 }
 
 fn cmd_info(model_path: &str) -> Result<(), String> {
@@ -363,6 +531,9 @@ fn run_main() -> Result<(), String> {
     }
     if cli.cmd == "tokenize" {
         return cmd_tokenize(&cli);
+    }
+    if cli.cmd == "serve" {
+        return cmd_serve(&cli);
     }
 
     let cuda = Arc::new(CudaContext::new(0)?);
