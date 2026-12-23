@@ -1,0 +1,224 @@
+# Task 3 (#13): Multi-platform release pipeline.
+#
+# Ships prebuilt ferrous-llm binaries for both Windows x64 and Linux x64
+# with embedded sm_75 PTX, plus a SHA256SUMS.txt for integrity checking.
+#
+# Triggers:
+#   - push of a v* tag   → creates/updates the GitHub release and uploads
+#                           both platform assets + SHA256SUMS.txt.
+#   - workflow_dispatch  → manual dry-run; uploads artifacts to the
+#                           workflow run but does not touch any release.
+#
+# Architecture notes:
+#   - The Windows build runs on the default GitHub Actions windows-2022
+#     runner, which already has MSVC BuildTools and the Windows SDK
+#     preinstalled. It installs the CUDA Toolkit 12.4.1 silently so
+#     build.rs's standard nvcc discovery path produces a non-empty PTX
+#     blob (the NVRTC fast path in build.rs is Windows-only and looks
+#     for a bundled .toolchain/cuda13/bin/nvrtc64_120_0.dll that is not
+#     shipped; the bare-nvcc path is the reliable cross-OS fallback).
+#   - The Linux build uses the nvidia/cuda:12.4.1-cudnn9-devel-ubuntu22.04
+#     container, the same one used by the CI no-CUDA fallback test, so
+#     the GPU build path is exercised on a real nvcc.
+#   - SHA256SUMS.txt is computed in the publish-release job (runs on
+#     ubuntu-22.04, sha256sum is available) after downloading both
+#     platform artifacts.
+#   - release-linux.yml is intentionally deleted: its build-linux job is
+#     a strict subset of this file's build-linux job. Keeping both would
+#     cause duplicate asset uploads on every v* tag.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  # ── Windows x64 build ──────────────────────────────────────────────────
+  build-windows:
+    name: build windows-x64
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          target: x86_64-pc-windows-msvc
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows
+
+      - name: Install CUDA Toolkit 12.4.1 (nvcc only)
+        # Silent install of nvcc + headers needed by build.rs's
+        # standard PTX-compile path. We do NOT install the full
+        # runtime — prebuilt binaries embed PTX that is JIT-compiled
+        # by the user's driver.
+        run: |
+          $installer = "C:\Windows\Temp\cuda_12.4.1_windows.exe"
+          Write-Host "Downloading CUDA Toolkit 12.4.1 installer..."
+          Invoke-WebRequest -Uri "https://developer.download.nvidia.com/compute/cuda/12.4.1/local_installers/cuda_12.4.1_551.85_windows.exe" `
+            -OutFile $installer -UseBasicParsing
+          Write-Host "Installing (silent, nvcc only)..."
+          # -s: silent, -noreg: no registry writes, -Win: accept license
+          & $installer /s /noreg -nvcc -silent
+          Remove-Item $installer -Force
+          # Add nvcc to PATH for build.rs discovery
+          $env:Path = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\bin;$env:Path"
+
+      - name: Build (release)
+        run: cargo build --release
+
+      - name: Package artifact
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([0-9][0-9.]*)"' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+          $bin = "ferrous-llm"
+          $dir = "dist/${bin}-v${version}-windows-x64"
+          New-Item -ItemType Directory -Path $dir -Force
+          Copy-Item "target/release/ferrous-llm.exe" "$dir/${bin}.exe"
+          # Use a here-string via Set-Content with an array to avoid
+          # the YAML block-scalar indent issue with here-strings.
+          $lines = @(
+            "ferrous-llm v$version (windows-x64)",
+            "Embedded PTX: sm_75 (GTX 16xx / RTX 20xx-50xx)",
+            "Runs with a standard NVIDIA driver (528+); no CUDA toolkit needed.",
+            "",
+            "Usage:",
+            "  .\ferrous-llm.exe info  --model model.gguf",
+            "  .\ferrous-llm.exe run   --model model.gguf --prompt YOUR_TEXT",
+            "  .\ferrous-llm.exe chat  --model model.gguf",
+            "  .\ferrous-llm.exe bench --model model.gguf"
+          )
+          Set-Content -Path "$dir/README.txt" -Value $lines -Encoding utf8
+
+      - name: Upload to workflow
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/ferrous-llm-*windows-x64*
+
+  # ── Linux x64 build ───────────────────────────────────────────────────
+  build-linux:
+    name: build linux-x64
+    runs-on: ubuntu-22.04
+    container:
+      image: nvidia/cuda:12.4.1-cudnn9-devel-ubuntu22.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build deps
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            curl ca-certificates build-essential pkg-config
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          target: x86_64-unknown-linux-gnu
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux
+
+      - name: Build (release)
+        run: cargo build --release
+
+      - name: Package artifact
+        run: |
+          set -euo pipefail
+          version="$(grep -E '^version *= *"[0-9][0-9.]+"' Cargo.toml | head -n 1 | sed -E 's/^version *= *"([^"]+)"$/\1/')"
+          bin="ferrous-llm"
+          mkdir -p "dist/${bin}-v${version}-linux-x64"
+          cp target/release/ferrous-llm "dist/${bin}-v${version}-linux-x64/${bin}"
+          {
+            printf 'ferrous-llm v%s (linux-x64)\n' "${version}"
+            printf 'Embedded PTX: sm_75 (GTX 16xx / RTX 20xx-50xx)\n'
+            printf 'Runs with a standard NVIDIA driver (528+); no CUDA toolkit needed.\n'
+            printf '\n'
+            printf 'Usage:\n'
+            printf '  ./ferrous-llm info  --model model.gguf\n'
+            printf '  ./ferrous-llm run   --model model.gguf --prompt YOUR_TEXT\n'
+            printf '  ./ferrous-llm chat  --model model.gguf\n'
+            printf '  ./ferrous-llm bench --model model.gguf\n'
+          } > "dist/${bin}-v${version}-linux-x64/README.txt"
+
+      - name: Upload to workflow
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: dist/
+
+  # ── Publish release ────────────────────────────────────────────────────
+  # Runs on a plain ubuntu-22.04 runner (no container) so that
+  # sha256sum is natively available for SHA256SUMS.txt generation.
+  # Needs both platform jobs; waits for all matrix legs to complete.
+  publish-release:
+    name: publish GitHub release
+    needs: [build-windows, build-linux]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/
+
+      - name: Compute SHA256SUMS.txt
+        # download-artifact@v4 expands each artifact into dist/<artifact-name>/
+        # (e.g. dist/ferrous-llm-vX.Y.Z-linux-x64/…).  We re-archive each
+        # directory into a version-prefixed .tar.gz / .zip matching the
+        # README asset convention (ferrous-llm-vX.Y.Z-linux-x64.tar.gz),
+        # then compute checksums on the final asset files.
+        run: |
+          set -euo pipefail
+          version="$(grep -E '^version *= *"[0-9][0-9.]+"' Cargo.toml | head -n 1 | sed -E 's/^version *= *"([^"]+)"$/\1/')"
+          bin="ferrous-llm"
+          cd dist
+          # Re-archive the Linux directory into a version-prefixed tarball
+          if [ -d "${bin}-v${version}-linux-x64" ]; then
+            tar -czf "${bin}-v${version}-linux-x64.tar.gz" "${bin}-v${version}-linux-x64/"
+            rm -rf "${bin}-v${version}-linux-x64/"
+          fi
+          # Re-archive the Windows directory into a version-prefixed zip
+          if [ -d "${bin}-v${version}-windows-x64" ]; then
+            apt-get install -y --no-install-recommends zip 2>/dev/null || true
+            zip -qr "${bin}-v${version}-windows-x64.zip" "${bin}-v${version}-windows-x64/"
+            rm -rf "${bin}-v${version}-windows-x64/"
+          fi
+          # Build SHA256SUMS.txt from all top-level asset files
+          find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) \
+            -exec sha256sum {} + > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create release & upload assets
+        # Pinned to the commit that @v2 resolves to (3bb12739…).
+        # v2 is a floating tag; pinning prevents a compromised or
+        # typosquatted push from silently entering the release pipeline.
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          draft: false
+          generate_release_notes: true
+          files: |
+            dist/*
+            dist/SHA256SUMS.txt
