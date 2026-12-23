@@ -1,0 +1,75 @@
+# CI for ferrous-llm — see issue #6.
+#
+# Design: ferrous-llm's zero-crate policy means `cargo` is the only setup
+# step. `build.rs` detects the absence of a CUDA toolchain and compiles
+# with the `ferrous_no_cuda` cfg: PTX kernel constants become empty and
+# the CUDA-requiring unit tests are cfg-gated out. No `nvidia/cuda`
+# runner label is needed — the no-GPU path is the fast, hermetic one,
+# and it still exercises the CPU-only logic:
+#   * quant bit-vector / independent-quant regression tests
+#   * SPM tokenizer + malformed byte-token handling
+#   * sampler (repeat penalty, determinism)
+#   * tokenizer pre-tokenization + chat templates
+#   * tiered LRU expert cache + direct NVMe + n-gram speculator (pure CPU)
+#   * zero-external-crate policy check (reads Cargo.toml, asserts no
+#     entries under [dependencies])
+#
+# CUDA-kernel parity tests are not exercised here (they need a driver
+# and the embedded sm_75 PTX); they run locally on a CUDA machine via
+# `cargo test --release`.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: check & build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo check (release)
+        run: cargo check --release
+
+      - name: cargo build (release)
+        run: cargo build --release
+
+  test:
+    name: unit tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      # Under the no-CUDA fallback this runs the 6 CPU-only tests;
+      # the zero-external-crate assertion is among them.
+      - name: cargo test (release)
+        run: cargo test --release

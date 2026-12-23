@@ -135,6 +135,23 @@ fn compile_with_nvrtc(_: &Path, _: &Path, _: &Path, _: &Path, _: &str) -> bool {
 const NVCC: &str = if cfg!(windows) { "nvcc.exe" } else { "nvcc" };
 const LIST_SEP: &str = if cfg!(windows) { ";" } else { ":" };
 
+/// Cheap probe: returns Ok(()) if we can *spawn* `exe`, Err if the OS says the
+/// binary is not found. Used only on the no-CUDA-root path to decide whether to
+/// fall back to the `ferrous_no_cuda` build instead of letting the real `.status()`
+/// call panic. We use `.spawn()` (not `.status()`) so the probe binary is killed
+/// immediately and cannot race the real invocation that follows it.
+fn spawn_probe(exe: &Path) -> Result<(), std::io::Error> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version");
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::null());
+    cmd.stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn()?;
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(())
+}
+
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(ferrous_no_cuda)");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -192,10 +209,27 @@ fn main() {
             vers.pop()
         }).flatten()
     };
+    // No CUDA root found via any ladder step. Try bare `nvcc` on PATH; if even that is
+    // missing, fall back to the no-CUDA build (empty PTX blobs, CPU-only unit tests)
+    // instead of hard-panicking. This makes CI on a plain ubuntu/windows runner (no
+    // GPU toolchain) succeed and run the zero-dep assertion + CPU-only tests.
+    let has_root = cuda_root.is_some();
     let nvcc = cuda_root
         .as_ref()
         .map(|r| r.join("bin").join(NVCC))
         .unwrap_or_else(|| PathBuf::from("nvcc"));
+
+    // Probe whether bare `nvcc` is actually invocable. When we have no CUDA root, we
+    // must NOT let `.status()` panic on a missing binary — that would break no-CUDA CI.
+    let bare_nvcc_missing = !has_root && spawn_probe(&nvcc).is_err();
+    if bare_nvcc_missing {
+        println!("cargo:rustc-cfg=ferrous_no_cuda");
+        eprintln!(
+            "ferrous-llm build: no CUDA toolchain found (no NVRTC DLL, no CUDA_PATH, no .toolchain/cuda13, no system CUDA, bare `nvcc` not on PATH). \
+             Building with ferrous_no_cuda fallback — PTX kernels will be empty, run CPU-only tests."
+        );
+        return;
+    }
 
     // Locate MSVC host compiler & Windows SDK headers for nvcc
     let mut path_entries: Vec<PathBuf> = Vec::new();

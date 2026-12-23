@@ -1,15 +1,29 @@
+#[cfg(not(ferrous_no_cuda))]
 use std::sync::Arc;
 
+#[cfg(not(ferrous_no_cuda))]
 use crate::cuda::{CudaContext, GpuBuf, MappedPinnedBuf};
+#[cfg(not(ferrous_no_cuda))]
 use crate::gpu_ops::{GpuKernels, MoeDownArgs16, MoeGateUpArgs16, MoeIndirectCtrl};
+#[cfg(not(ferrous_no_cuda))]
 use crate::model::{ModelArch, ModelConfig, cpu_apply_rope_head, cpu_gqa_attention_head};
+#[cfg(not(ferrous_no_cuda))]
 use crate::quant::{
-    CpuPool, CpuQ8Block, GgmlType, KVALUES_MXFP4, dequantize_row, detect_avx512_vnni,
-    e8m0_to_f32_half, f16_to_f32, f32_slice_to_f16_fast, f32_to_f16, quantize_f32_to_cpu_q8,
-    vec_dot_quant_2row_b1_dispatched,
+    CpuPool, CpuQ8Block, dequantize_row, detect_avx512_vnni, f32_slice_to_f16_fast,
+    quantize_f32_to_cpu_q8, vec_dot_quant_2row_b1_dispatched,
 };
+#[cfg(ferrous_no_cuda)]
+use crate::quant::e8m0_to_f32_half;
+use crate::quant::{GgmlType, f16_to_f32, f32_to_f16};
+#[cfg(ferrous_no_cuda)]
+use crate::quant::KVALUES_MXFP4;
+#[cfg(ferrous_no_cuda)]
 use crate::spec::propose_ngram;
-use crate::tiered::{DirectNvmeReader, DirectReadRaw, DirectReadReq, ExpertKey, RamExpertCache};
+#[cfg(ferrous_no_cuda)]
+use crate::tiered::DirectNvmeReader;
+#[cfg(ferrous_no_cuda)]
+use crate::tiered::{DirectReadRaw, DirectReadReq, ExpertKey};
+use crate::tiered::RamExpertCache;
 
 fn pseudo_rng(seed: &mut u64) -> f32 {
     let mut x = *seed;
@@ -100,6 +114,7 @@ fn make_random_quant_row(ty: GgmlType, k: usize, seed: &mut u64) -> Vec<u8> {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_all_quant_cpu_and_cuda_vs_fp32_ref() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -281,6 +296,7 @@ fn test_all_quant_cpu_and_cuda_vs_fp32_ref() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_cuda_rmsnorm_rope_gqa_attention_and_sinks() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -468,6 +484,7 @@ fn test_tiered_lru_direct_nvme_and_ngram_spec() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_cuda_swiglu_oai_shortconv_and_moe_routing() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -539,6 +556,7 @@ fn test_cuda_swiglu_oai_shortconv_and_moe_routing() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_cuda_batched_moe_q2k_q3k_vs_fp32_ref() {
     // Validates the 3-launch batched GPU MoE pipeline (Q2_K gate/up + SwiGLU+Q8_1 + Q3_K down-add)
     // specifically at K_effn=768 (nb_k=3, odd superblock count!) and B=3 multi-token speculative batch!
@@ -696,6 +714,7 @@ fn test_cuda_batched_moe_q2k_q3k_vs_fp32_ref() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_cpu_vs_gpu_rope_and_f16c_gqa_parity() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -802,6 +821,7 @@ fn test_cpu_vs_gpu_rope_and_f16c_gqa_parity() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_wave7a_fused_attn_indirect_moe_and_2row_vnni() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -1088,6 +1108,7 @@ fn test_wave7a_fused_attn_indirect_moe_and_2row_vnni() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_qwen4_hc_gdn_ple_shexp_mtp_vs_fp32_ref() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -1433,6 +1454,7 @@ fn test_qwen4_hc_gdn_ple_shexp_mtp_vs_fp32_ref() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_qwen4_fullattn_hd256_q8_0_q5k_and_shexp_vs_fp32_ref() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -1743,6 +1765,7 @@ fn test_qwen4_fullattn_hd256_q8_0_q5k_and_shexp_vs_fp32_ref() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_strict_exact_q8_1_cpu_vs_gpu_parity() {
     use crate::quant::vec_dot_quant_multi_dispatched;
 
@@ -2176,6 +2199,7 @@ fn test_sampler_unique_repeat_penalty_and_determinism() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_cpu_gpu_q8_1_quantizer_rounding_parity() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -2213,6 +2237,7 @@ fn test_cpu_gpu_q8_1_quantizer_rounding_parity() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_gemma2_gemma3_and_phi4_cuda_primitives() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -2462,6 +2487,7 @@ fn test_gemma2_gemma3_and_phi4_cuda_primitives() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_qwen35_silu_gdn_norm_and_pack_ba() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -2534,6 +2560,7 @@ fn test_qwen35_silu_gdn_norm_and_pack_ba() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_deepseek2_mla_absorbed_vs_unabsorbed_and_routing() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -2647,6 +2674,7 @@ fn test_deepseek2_mla_absorbed_vs_unabsorbed_and_routing() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_corrupted_truncated_unsupported_and_mmproj_gguf_rejection() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -2908,6 +2936,7 @@ fn test_new_quants_independent_bit_vectors() {
 }
 
 #[test]
+#[cfg(not(ferrous_no_cuda))]
 fn test_qk_norm_rope_kv_update_zero_q_heads_mtp_catchup() {
     // Regression test for Qwen4 MTP KV-only catchup (`n_q_heads == 0, q == 0, q_norm_w == 0`).
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
@@ -2993,4 +3022,29 @@ fn test_qk_norm_rope_kv_update_zero_q_heads_mtp_catchup() {
     assert!(max_k_err < 3e-3, "MTP KV-only K cache err={max_k_err}");
     assert!(max_v_err < 2e-3, "MTP KV-only V cache err={max_v_err}");
     eprintln!("  [Qwen4 MTP KV-Only Catchup (n_q_heads=0)] max_k_err={max_k_err:.6} max_v_err={max_v_err:.6} PASS");
+}
+
+#[test]
+fn test_zero_external_crates() {
+    // CI zero-dep assertion: the ferrous-llm policy is "zero external crates".
+    // Parse Cargo.toml directly — no YAML crate needed (adding one would break the very policy
+    // this test protects).
+    let toml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("read Cargo.toml");
+    let mut in_deps = false;
+    for line in toml.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_deps = l == "[dependencies]";
+            continue;
+        }
+        if in_deps
+            && !l.is_empty()
+            && !l.starts_with('#')
+            && !l.starts_with("//")
+        {
+            panic!("zero-dep policy violated — unexpected [dependencies] entry: {line}");
+        }
+    }
+    eprintln!("  [Zero-External-Crates Assertion] PASS");
 }
