@@ -23,6 +23,33 @@ fn pseudo_rng(seed: &mut u64) -> f32 {
 }
 
 #[test]
+fn test_q8_pair_distinct_rows_and_tails() {
+    let mut seed = 0xbeef_1923_u64;
+    let ty = GgmlType::Q8_0;
+    for k in [0, 32, 128, 160, 192, 224, 512, 2048] {
+        let x: Vec<_> = (0..k).map(|_| pseudo_rng(&mut seed)).collect();
+        let mut q = Vec::new();
+        quantize_f32_to_cpu_q8(&x, &mut q);
+        let mut a = make_random_quant_row(ty, k, &mut seed);
+        let mut b = make_random_quant_row(ty, k, &mut seed);
+        b.insert(0, 0); // Unaligned scales and weights.
+        if k != 0 { a[2..34].fill(i8::MIN as u8); }
+        let (u, v) = vec_dot_quant_2row_b1_dispatched(false, ty, &a, &b[1..], &x, &q);
+        for (got, row) in [(u, &a[..]), (v, &b[1..])] {
+            let single = crate::quant::vec_dot_quant_fast(ty, row, &x, &q);
+            assert_eq!(got.to_bits(), single.to_bits(), "width {k}");
+            let mut w = vec![0.0; k];
+            dequantize_row(ty, row, &mut w);
+            let expected: f32 = w.iter().enumerate().map(|(i, v)| {
+                let block = &q[i / 32];
+                v * (block.qs[i % 32] as f32 * block.d)
+            }).sum();
+            assert!((got - expected).abs() < 1e-4 * expected.abs().max(1.0), "width {k}");
+        }
+    }
+}
+
+#[test]
 fn packed_q8_lanes_match_scalar_fields_after_reuse() {
     let mut seed = 17;
     let mut q = Vec::new();
