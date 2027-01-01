@@ -814,7 +814,7 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
 
 // ============================================================================
 // Quantized CPU activation (Q8_1-style per 32-element block) for fast integer
-// AVX2 / AVX-512 VNNI dot products (direct RAM-resident MoE expert execution!)
+// AVX2 / AVX-VNNI / AVX-512 VNNI dot products (direct RAM-resident MoE expert execution!)
 // ============================================================================
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Default)]
@@ -886,14 +886,19 @@ pub(crate) fn pack_q8_lanes(blocks: &mut [CpuQ8Block]) {
     }
 }
 
-// AVX2 helper: dot product of 16 unsigned bytes [0..255] with 16 signed bytes [-127..127]
+// AVX2 pairwise sums are exact for unpacked Q2_K, Q3_K and Q6_K values (0..63).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn dot_u8_i8_16_avx2(u: std::arch::x86_64::__m128i, s: std::arch::x86_64::__m128i) -> i32 {
+#[inline(always)]
+unsafe fn dot_u8_i8_16<const AVX_VNNI: bool>(
+    u: std::arch::x86_64::__m128i,
+    s: std::arch::x86_64::__m128i,
+) -> i32 {
     use std::arch::x86_64::*;
-    let p = _mm_maddubs_epi16(u, s);
-    let p32 = _mm_madd_epi16(p, _mm_set1_epi16(1));
+    let p32 = if AVX_VNNI {
+        _mm_dpbusd_avx_epi32(_mm_setzero_si128(), u, s)
+    } else {
+        _mm_madd_epi16(_mm_maddubs_epi16(u, s), _mm_set1_epi16(1))
+    };
     let hi = _mm_srli_si128::<8>(p32);
     let s1 = _mm_add_epi32(p32, hi);
     let s2 = _mm_add_epi32(s1, _mm_srli_si128::<4>(s1));
@@ -906,7 +911,14 @@ unsafe fn dot_u8_i8_16_avx2(u: std::arch::x86_64::__m128i, s: std::arch::x86_64:
 unsafe fn dot_u8_i8_32_avx2(u: std::arch::x86_64::__m256i, s: std::arch::x86_64::__m256i) -> i32 {
     use std::arch::x86_64::*;
     let p = _mm256_maddubs_epi16(u, s);
-    let p32 = _mm256_madd_epi16(p, _mm256_set1_epi16(1));
+    hsum256_epi32(_mm256_madd_epi16(p, _mm256_set1_epi16(1)))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum256_epi32(p32: std::arch::x86_64::__m256i) -> i32 {
+    use std::arch::x86_64::*;
     let lo = _mm256_castsi256_si128(p32);
     let hi = _mm256_extracti128_si256::<1>(p32);
     let sum = _mm_add_epi32(lo, hi);
@@ -1004,8 +1016,8 @@ unsafe fn vec_dot_q2_k_avx2(w_row: &[u8], x_q8: &[CpuQ8Block]) -> f32 {
                 let x1 = _mm_load_si128(xq.qs.as_ptr().add(16) as *const __m128i);
                 let u0 = _mm_and_si128(q0, mask);
                 let u1 = _mm_and_si128(q1, mask);
-                let s0 = dot_u8_i8_16_avx2(u0, x0);
-                let s1 = dot_u8_i8_16_avx2(u1, x1);
+                let s0 = dot_u8_i8_16::<false>(u0, x0);
+                let s1 = dot_u8_i8_16::<false>(u1, x1);
                 let sc0 = scales[is];
                 let sc1 = scales[is + 1];
                 is += 2;
@@ -1068,8 +1080,8 @@ unsafe fn vec_dot_q3_k_avx2(w_row: &[u8], x_q8: &[CpuQ8Block]) -> f32 {
                 let xq = &x_q8[b * 8 + half * 4 + j];
                 let x0 = _mm_load_si128(xq.qs.as_ptr() as *const __m128i);
                 let x1 = _mm_load_si128(xq.qs.as_ptr().add(16) as *const __m128i);
-                let s0 = dot_u8_i8_16_avx2(u0, x0);
-                let s1 = dot_u8_i8_16_avx2(u1, x1);
+                let s0 = dot_u8_i8_16::<false>(u0, x0);
+                let s1 = dot_u8_i8_16::<false>(u1, x1);
                 let dl0 = d_all * (sc[is] as i32 - 32) as f32;
                 let dl1 = d_all * (sc[is + 1] as i32 - 32) as f32;
                 is += 2;
@@ -1087,6 +1099,19 @@ unsafe fn vec_dot_q3_k_avx2(w_row: &[u8], x_q8: &[CpuQ8Block]) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn vec_dot_q6_k_avx2(w_row: &[u8], x_q8: &[CpuQ8Block]) -> f32 {
+    vec_dot_q6_k_inner::<false>(w_row, x_q8)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn vec_dot_q6_k_avx_vnni(w_row: &[u8], x_q8: &[CpuQ8Block]) -> f32 {
+    vec_dot_q6_k_inner::<true>(w_row, x_q8)
+}
+
+// Specialize inside the target-feature wrappers, not once per 16 weights.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn vec_dot_q6_k_inner<const AVX_VNNI: bool>(w_row: &[u8], x_q8: &[CpuQ8Block]) -> f32 {
     use std::arch::x86_64::*;
     let nb_k = x_q8.len() / 8;
     let mask_lo = _mm_set1_epi8(0x0F);
@@ -1132,8 +1157,8 @@ unsafe fn vec_dot_q6_k_avx2(w_row: &[u8], x_q8: &[CpuQ8Block]) -> f32 {
                 let xq = &x_q8[b * 8 + half * 4 + p];
                 let x0 = _mm_load_si128(xq.qs.as_ptr() as *const __m128i);
                 let x1 = _mm_load_si128(xq.qs.as_ptr().add(16) as *const __m128i);
-                let s0 = dot_u8_i8_16_avx2(parts[p].0, x0);
-                let s1 = dot_u8_i8_16_avx2(parts[p].1, x1);
+                let s0 = dot_u8_i8_16::<AVX_VNNI>(parts[p].0, x0);
+                let s1 = dot_u8_i8_16::<AVX_VNNI>(parts[p].1, x1);
                 let sc0 = (sc[p * 2] as i8) as f32;
                 let sc1 = (sc[p * 2 + 1] as i8) as f32;
                 acc += d * sc0 * (xq.d * s0 as f32 - 32.0 * xq.s0);
@@ -1177,7 +1202,29 @@ unsafe fn vec_dot_mxfp4_avx2(w_row: &[u8], x_q8: &[CpuQ8Block]) -> f32 {
     acc
 }
 
-/// Fast quantized row dot product using AVX2 SIMD (falls back cleanly for rare formats)
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn vec_dot_q8_0_avx_vnni(w_row: &[u8], x_q8: &[CpuQ8Block]) -> f32 {
+    use std::arch::x86_64::*;
+    let bias = _mm256_set1_epi8(i8::MIN);
+    let zero = _mm256_setzero_si256();
+    let mut acc = 0.0f32;
+    for (b, xq) in x_q8.iter().enumerate() {
+        let blk = &w_row[b * 34..(b + 1) * 34];
+        let wd = f16_to_f32(read_u16_le(blk, 0));
+        let w = _mm256_loadu_si256(blk[2..].as_ptr().cast());
+        let x = _mm256_load_si256(xq.qs.as_ptr().cast());
+        // VPDPBUSD takes u8 x i8. Remove the +128 bias in i32 before scaling
+        // to preserve the scalar result even for -128 and cancelling terms.
+        let product = _mm256_dpbusd_avx_epi32(zero, _mm256_xor_si256(w, bias), x);
+        let offset = _mm256_dpbusd_avx_epi32(zero, bias, x);
+        let sumi = hsum256_epi32(_mm256_sub_epi32(product, offset));
+        acc += wd * xq.d * sumi as f32;
+    }
+    acc
+}
+
+/// Single-row fallback after the AVX-512 multi-batch and paired-row dispatchers.
 #[inline]
 pub fn vec_dot_quant_fast(ty: GgmlType, w_row: &[u8], x_f32: &[f32], x_q8: &[CpuQ8Block]) -> f32 {
     #[cfg(target_arch = "x86_64")]
@@ -1189,7 +1236,13 @@ pub fn vec_dot_quant_fast(ty: GgmlType, w_row: &[u8], x_f32: &[f32], x_q8: &[Cpu
                     GgmlType::Q4K => return vec_dot_q4_k_avx2(w_row, x_q8),
                     GgmlType::Q2K => return vec_dot_q2_k_avx2(w_row, x_q8),
                     GgmlType::Q3K => return vec_dot_q3_k_avx2(w_row, x_q8),
+                    GgmlType::Q6K if is_x86_feature_detected!("avxvnni") => {
+                        return vec_dot_q6_k_avx_vnni(w_row, x_q8);
+                    }
                     GgmlType::Q6K => return vec_dot_q6_k_avx2(w_row, x_q8),
+                    GgmlType::Q8_0 if is_x86_feature_detected!("avxvnni") => {
+                        return vec_dot_q8_0_avx_vnni(w_row, &x_q8[..x_f32.len() / 32]);
+                    }
                     GgmlType::MXFP4 => return vec_dot_mxfp4_avx2(w_row, x_q8),
                     _ => {}
                 }

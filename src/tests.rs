@@ -120,6 +120,53 @@ fn make_random_quant_row(ty: GgmlType, k: usize, seed: &mut u64) -> Vec<u8> {
 }
 
 #[test]
+fn test_avx_vnni_rows_vs_fp32() {
+    use crate::quant::vec_dot_quant_multi_dispatched;
+
+    // Bypass AVX-512 even on machines with both extensions. Exercise the
+    // AVX-VNNI path when available and the ordinary fallback elsewhere.
+    #[cfg(target_arch = "x86_64")]
+    let avx_vnni = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("avxvnni");
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx_vnni = false;
+    // Written to the stream directly so a passing run still shows which path it covered.
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        format!("test_avx_vnni_rows_vs_fp32: AVX-VNNI detected: {avx_vnni}\n").as_bytes(),
+    );
+    let mut seed = 0x8BAD_F00D_u64;
+    for (ty, k) in [(GgmlType::Q8_0, 160), (GgmlType::Q6K, 512)] {
+        let mut row = make_random_quant_row(ty, k, &mut seed);
+        if ty == GgmlType::Q8_0 {
+            row[2..34].fill(i8::MIN as u8);
+        }
+        let mut w = vec![0.0; k];
+        dequantize_row(ty, &row, &mut w);
+        let mut x: Vec<_> = (0..k).map(|_| pseudo_rng(&mut seed)).collect();
+        x[..32].fill(-1.0);
+        x[32..64].fill(0.0);
+        let mut q = Vec::new();
+        quantize_f32_to_cpu_q8(&x, &mut q);
+        // The scalar Q6_K fallback reads x, so give it the same activations as the SIMD paths.
+        for (i, value) in x.iter_mut().enumerate() {
+            let block = &q[i / 32];
+            *value = block.qs[i % 32] as f32 * block.d;
+        }
+        // Summed in f64: an f32 reference can drift past the tolerance by itself.
+        let expected = w.iter().zip(&x).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>() as f32;
+        let mut out = [0.0; 2];
+        let zeros = vec![0.0; k];
+        let zero_q = vec![CpuQ8Block::default(); k / 32];
+        vec_dot_quant_multi_dispatched(false, ty, &row, &[&x, &zeros], &[&q, &zero_q], &mut out);
+        assert!((out[0] - expected).abs() < 1e-4 * expected.abs().max(1.0),
+            "{ty:?}: got {}, expected {expected}", out[0]);
+        assert_eq!(out[1], 0.0);
+        let pair = vec_dot_quant_2row_b1_dispatched(false, ty, &row, &row, &x, &q);
+        assert_eq!(pair, (out[0], out[0]));
+    }
+}
+
+#[test]
 fn test_all_quant_cpu_and_cuda_vs_fp32_ref() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));

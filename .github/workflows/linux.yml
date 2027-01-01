@@ -68,7 +68,7 @@ jobs:
             server:: direct_io_unix:: dspark:: model:: policy:: spec:: \
             tests::gguf_validation::invalid_gguf tests::test_new_quants_independent_bit_vectors \
             tests::test_sampler tests::test_spm tests::test_tokenizer tests::test_tiered_lru \
-            tests::packed_q8_lanes tests::grows_only_when_needed \
+            tests::packed_q8_lanes tests::grows_only_when_needed tests::test_avx_vnni_rows_vs_fp32 \
             tiered::elastic::tests::elastic_ tiered::elastic::policy_tests::prediction_ \
             tiered::elastic::policy_tests::reservations_ | tee "$RUNNER_TEMP/test.log"
           grep -F 'direct_io_unix::tests::concurrent_waves_are_byte_exact ... ok' "$RUNNER_TEMP/test.log"

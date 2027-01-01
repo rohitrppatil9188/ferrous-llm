@@ -274,6 +274,10 @@ We never claim support for an architecture or quantization until a real GGUF is 
 
 The actual router always selects the experts. [Experimental lookahead and speculation](docs/adaptive-inference.md#experimental-switches) default to off. Extra movement can outweigh any savings, so check end-to-end time and the answer on your hardware.
 
+On x86-64, the CPU uses AVX-VNNI for `Q8_0` and `Q6_K` rows when AVX2 and
+AVX-VNNI are available but the AVX-512 VNNI kernels are not. Detection is
+automatic; no CPU-specific build flags are needed.
+
 ### Architecture & Engineering Docs
 - **[ROADMAP.md](ROADMAP.md)** — **Public 6-Part Roadmap**, shipped milestones, and upcoming engineering tracks
 - **[PROJECT_STATE.md](PROJECT_STATE.md)** — v0.5.0 release checks and historical architecture, quantization and benchmark matrices
