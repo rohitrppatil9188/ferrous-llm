@@ -3326,6 +3326,53 @@ unsafe fn vec_dot_q8_0_2row_vnni(w0: &[u8], w1: &[u8], x_q8: &[CpuQ8Block]) -> (
     (o0, o1)
 }
 
+/// Share the activation and unsigned-weight correction across two Q8_0 rows.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni,f16c")]
+unsafe fn vec_dot_q8_0_2row_avx_vnni(w0: &[u8], w1: &[u8], xs: &[CpuQ8Block]) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let bias = _mm256_set1_epi8(i8::MIN);
+    let zero = _mm256_setzero_si256();
+    let mut sums = [0.0f32; 2];
+    let mut i = 0;
+    while i + 4 <= xs.len() {
+        let q = &xs[i..i + 4];
+        let xd = _mm_load_ps(q[0].lanes.as_ptr());
+        let x = [0, 1, 2, 3].map(|k| _mm256_load_si256(q[k].qs.as_ptr().cast()));
+        // VPDPBUSD takes u8 x i8. Undo the +128 in i32, including for weight -128.
+        let corr = x.map(|v| _mm256_dpbusd_avx_epi32(zero, bias, v));
+        for (dst, row) in sums.iter_mut().zip([w0, w1]) {
+            let chunk = &row[i * 34..(i + 4) * 34];
+            let wd = _mm_cvtph_ps(_mm_setr_epi16(
+                read_u16_le(chunk, 0) as i16, read_u16_le(chunk, 34) as i16,
+                read_u16_le(chunk, 68) as i16, read_u16_le(chunk, 102) as i16,
+                0, 0, 0, 0,
+            ));
+            let dot = [0, 1, 2, 3].map(|k| {
+                let w = _mm256_loadu_si256(chunk.as_ptr().add(k * 34 + 2).cast());
+                let p = _mm256_dpbusd_avx_epi32(zero, _mm256_xor_si256(w, bias), x[k]);
+                _mm256_sub_epi32(p, corr[k])
+            });
+            let h = _mm256_hadd_epi32(_mm256_hadd_epi32(dot[0], dot[1]), _mm256_hadd_epi32(dot[2], dot[3]));
+            let v = _mm_cvtepi32_ps(_mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256::<1>(h)));
+            let mut values = [0.0f32; 4];
+            _mm_storeu_ps(values.as_mut_ptr(), _mm_mul_ps(_mm_mul_ps(wd, xd), v));
+            // Keep single-row rounding order, including the final 1–3 blocks.
+            for value in values { *dst += value; }
+        }
+        i += 4;
+    }
+    for (i, xq) in xs.iter().enumerate().skip(i) {
+        for (dst, row) in sums.iter_mut().zip([w0, w1]) {
+            let blk = &row[i * 34..(i + 1) * 34];
+            let wd = f16_to_f32(read_u16_le(blk, 0));
+            let dot: i32 = blk[2..].iter().zip(&xq.qs).map(|(&w, &x)| w as i8 as i32 * x as i32).sum();
+            *dst += wd * xq.d * dot as f32;
+        }
+    }
+    (sums[0], sums[1])
+}
+
 #[inline]
 pub fn vec_dot_quant_2row_b1_dispatched(
     has_vnni: bool,
@@ -3348,6 +3395,12 @@ pub fn vec_dot_quant_2row_b1_dispatched(
                 _ => {}
             }
         }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if ty == GgmlType::Q8_0 && is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("avxvnni") && is_x86_feature_detected!("f16c")
+    {
+        return unsafe { vec_dot_q8_0_2row_avx_vnni(w_row0, w_row1, &x_q8[..x_f32.len() / 32]) };
     }
     let mut o0 = [0.0f32; 1];
     let mut o1 = [0.0f32; 1];
