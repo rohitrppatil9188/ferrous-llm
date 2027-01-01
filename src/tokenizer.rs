@@ -877,12 +877,12 @@ impl Tokenizer {
             "kimi-k2" => PreTokenizerKind::KimiK2,
             "deepseek-llm" => PreTokenizerKind::DeepSeekLlm,
             "lfm2" | "llama3" | "llama-bpe" | "llama-v3" => PreTokenizerKind::Llama3,
-            "qwen35" | "qwen4" => PreTokenizerKind::Qwen35,
+            "qwen35" | "qwen35moe" | "qwen4" => PreTokenizerKind::Qwen35,
             "qwen2" | "qwen3" => PreTokenizerKind::Qwen2,
             _ => match arch.as_str() {
                 "lfm2moe" | "lfm2" | "llama" => PreTokenizerKind::Llama3,
                 "phi3" => PreTokenizerKind::Gpt4o,
-                "qwen35" | "qwen4exp" => PreTokenizerKind::Qwen35,
+                "qwen35" | "qwen35moe" | "qwen4exp" => PreTokenizerKind::Qwen35,
                 "deepseek2" => PreTokenizerKind::DeepSeekLlm,
                 _ => PreTokenizerKind::Qwen2,
             },
@@ -983,16 +983,19 @@ impl Tokenizer {
                     format!("{sys_block}<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think>")
                 }
             }
-            "qwen2" | "qwen3" | "qwen3moe" | "qwen35" => {
+            "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" => {
                 let sys_block = match sys_opt {
                     Some(sys) => format!("<|im_start|>system\n{sys}<|im_end|>\n"),
                     None => String::new(),
                 };
-                // Official Qwen3 / Qwen3.5 Jinja: thinking is ON by default (None or Some(true)),
+                // Official Qwen3 / Qwen3.5 / Qwen3.6 Jinja: thinking is ON by default (None or Some(true)),
                 // and suppressed ONLY when `enable_thinking` is explicitly false (`--no-think`).
-                let suppress_think = (self.has_think_template || self.arch == "qwen35") && think == Some(false);
+                let suppress_think = (self.has_think_template || matches!(self.arch.as_str(), "qwen35" | "qwen35moe")) && think == Some(false);
                 if suppress_think {
                     format!("{sys_block}<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+                } else if self.arch == "qwen35moe" {
+                    // Official Qwen3.5/3.6 MoE Jinja opens `<think>\n` on generation prompt
+                    format!("{sys_block}<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n")
                 } else {
                     format!("{sys_block}<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n")
                 }
@@ -1082,10 +1085,12 @@ impl Tokenizer {
                     format!("<|im_end|>\n<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think>")
                 }
             }
-            "qwen3" | "qwen3moe" | "qwen35" => {
-                let suppress_think = (self.has_think_template || self.arch == "qwen35") && think == Some(false);
+            "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" => {
+                let suppress_think = (self.has_think_template || matches!(self.arch.as_str(), "qwen35" | "qwen35moe")) && think == Some(false);
                 if suppress_think {
                     format!("<|im_end|>\n<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+                } else if self.arch == "qwen35moe" {
+                    format!("<|im_end|>\n<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n")
                 } else {
                     format!("<|im_end|>\n<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n")
                 }

@@ -18,6 +18,14 @@
 
 ---
 
+## Completed Locally (Unreleased, Pending Release)
+
+| Feature | Status | What's Verified |
+| :--- | :---: | :--- |
+| **Qwen3.5-MoE (`qwen35moe`) Sparse MoE Support** (issue [#17](https://github.com/rohitrppatil9188/ferrous-llm/issues/17)) | **Implemented & verified locally** | `Qwen3.6-35B-A3B-Q2_K.gguf` (`12.58 GiB`, 40L + 1 MTP, 256 experts top-8, shared expert `512`): dedicated `src/qwen35moe.rs` on the 3-tier VRAM/RAM/NVMe engine with GDN + FullAttn hybrid, sigmoid-gated shared expert, dynamic tiering/overlap, and new 256-bit AVX2+FMA Q2_K/Q3_K CPU kernels. Parity vs `llama.cpp`: `"The capital of France is"` → **` Paris`** (`-0.52432` vs `-0.515`), `"The"` → **` following`** (`-2.34802` vs `-2.333`). Benchmark (`--chat --threads 6 --max-tokens 64 --ctx 1024 --runs 3`): **`23.70 T/s` avg / `27.71` peak / `28.14` steady**, cache `71.6%` VRAM / `28.4%` RAM / `0.1%` NVMe; `23/23` tests pass. |
+
+---
+
 ## In Progress
 
 | Phase | Milestone | Active Work |
@@ -32,7 +40,7 @@
 | :--- | :---: | :--- |
 | **Part 2 — OpenAI-Compatible Local Server** | [Milestone #1](https://github.com/rohitrppatil9188/ferrous-llm/milestone/1) | Zero-crate `ferrous-llm serve` HTTP/1.1 server ([#3](https://github.com/rohitrppatil9188/ferrous-llm/issues/3)), `/v1/chat/completions` with SSE streaming ([#4](https://github.com/rohitrppatil9188/ferrous-llm/issues/4)), KV/GDN prefix reuse & bounded request queue for drop-in Open WebUI / OpenAI SDK / Continue support ([#5](https://github.com/rohitrppatil9188/ferrous-llm/issues/5)). |
 | **Part 4 — Non-NVIDIA Hardware Backends** | [Milestone #2](https://github.com/rohitrppatil9188/ferrous-llm/milestone/2) | CPU-only runtime fallback without an NVIDIA CUDA driver ([#8](https://github.com/rohitrppatil9188/ferrous-llm/issues/8)) and Vulkan Compute (AMD & Intel GPUs) + macOS Metal backend ([#19](https://github.com/rohitrppatil9188/ferrous-llm/issues/19)). |
-| **Part 5 — Pushing Performance, New Models & Vision** | [Milestone #3](https://github.com/rohitrppatil9188/ferrous-llm/milestone/3) | Optimize dense I-quant CUDA kernels with 2-row warp-LUT fast paths (`3x+` target on `gemma-2-2b-IQ4_XS`) ([#9](https://github.com/rohitrppatil9188/ferrous-llm/issues/9)), prefill/TTFT & 3-tier MoE scheduling optimization ([#10](https://github.com/rohitrppatil9188/ferrous-llm/issues/10)), Gemma 4 (`gemma4`) ([#11](https://github.com/rohitrppatil9188/ferrous-llm/issues/11)), Qwen3.5-MoE (`qwen35moe`) sparse MoE ([#17](https://github.com/rohitrppatil9188/ferrous-llm/issues/17)), and dedicated Vision / Multimodal (`mmproj`) pipeline ([#18](https://github.com/rohitrppatil9188/ferrous-llm/issues/18)). |
+| **Part 5 — Pushing Performance, New Models & Vision** | [Milestone #3](https://github.com/rohitrppatil9188/ferrous-llm/milestone/3) | Optimize dense I-quant CUDA kernels with 2-row warp-LUT fast paths (`3x+` target on `gemma-2-2b-IQ4_XS`) ([#9](https://github.com/rohitrppatil9188/ferrous-llm/issues/9)), prefill/TTFT & 3-tier MoE scheduling optimization ([#10](https://github.com/rohitrppatil9188/ferrous-llm/issues/10)), Gemma 4 (`gemma4`) ([#11](https://github.com/rohitrppatil9188/ferrous-llm/issues/11)), and dedicated Vision / Multimodal (`mmproj`) pipeline ([#18](https://github.com/rohitrppatil9188/ferrous-llm/issues/18)). |
 | **Part 6 — Reproducible Benchmarks & v1.0 Launch** | [Milestone #4](https://github.com/rohitrppatil9188/ferrous-llm/milestone/4) | Cross-platform one-command benchmark & parity harness ([#12](https://github.com/rohitrppatil9188/ferrous-llm/issues/12)) and automated tag-triggered Windows/Linux GitHub Releases + v1.0 launch packaging ([#13](https://github.com/rohitrppatil9188/ferrous-llm/issues/13)). |
 
 ---

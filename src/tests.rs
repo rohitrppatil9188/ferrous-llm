@@ -2994,3 +2994,43 @@ fn test_qk_norm_rope_kv_update_zero_q_heads_mtp_catchup() {
     assert!(max_v_err < 2e-3, "MTP KV-only V cache err={max_v_err}");
     eprintln!("  [Qwen4 MTP KV-Only Catchup (n_q_heads=0)] max_k_err={max_k_err:.6} max_v_err={max_v_err:.6} PASS");
 }
+
+#[test]
+fn test_qwen35moe_chat_template_and_pretokenizer() {
+    use crate::tokenizer::{PreTokenizerKind, Tokenizer};
+    let t = Tokenizer::new_for_test(
+        vec!["a".into(), "b".into()],
+        vec![],
+        vec![("<|im_start|>".into(), 0), ("<|im_end|>".into(), 1)],
+        None,
+        1,
+        false,
+        false,
+        PreTokenizerKind::Qwen35,
+        "qwen35moe",
+        true,
+    );
+    assert_eq!(t.pre_kind, PreTokenizerKind::Qwen35);
+    let think_on = t.format_chat_ex("hi", None, None);
+    assert_eq!(think_on, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n");
+    let think_off = t.format_chat_ex("hi", None, Some(false));
+    assert_eq!(think_off, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    let follow = t.format_chat_followup_ex("again", Some(false));
+    assert_eq!(follow, "<|im_end|>\n<|im_start|>user\nagain<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+}
+
+#[test]
+fn test_qwen35moe_config_dimensions() {
+    use crate::qwen35moe::Qwen35MoeConfig;
+    let cfg = Qwen35MoeConfig {
+        n_layers_all: 41, n_layers: 40, dim: 2048, expert_ffn_dim: 512, shexp_ffn_dim: 512,
+        vocab_size: 248320, context_length: 262144, n_heads: 16, n_kv_heads: 2,
+        head_dim: 256, rope_dim: 64, rope_base: 10_000_000.0, rms_eps: 1e-6,
+        ssm_conv_kernel: 4, ssm_d_state: 128, ssm_n_group: 16, ssm_dt_rank: 32,
+        ssm_d_inner: 4096, is_recurrent: vec![],
+        n_experts: 256, n_experts_used: 8, expert_weights_scale: 1.0,
+    };
+    assert_eq!(cfg.conv_dim(), 8192);
+    assert_eq!(cfg.n_layers_all - cfg.n_layers, 1); // optional MTP block
+    assert_eq!(cfg.n_experts / cfg.n_experts_used, 32);
+}
