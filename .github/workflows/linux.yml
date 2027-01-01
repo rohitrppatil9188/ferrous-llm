@@ -49,13 +49,15 @@ jobs:
       - name: Build the server and check the four CUDA modules
         run: |
           cargo check --offline --locked
-          cargo build --release --offline --locked
+          cargo build --release --offline --locked --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.jsonl"
+          out=$(jq -er 'select(.reason == "build-script-executed") | .out_dir' "$RUNNER_TEMP/build.jsonl")
+          test -d "$out"
           ./target/release/ferrous-llm --version
           ./target/release/ferrous-llm serve --help
           for kernel in quant_gemv ops attention qwen4; do
-            files=(target/release/build/ferrous-llm-*/out/"$kernel.ptx")
-            grep -Eq '^\.version[[:space:]]+8\.0$' "${files[0]}"
-            grep -Eq '^\.target[[:space:]]+sm_75([,[:space:]]|$)' "${files[0]}"
+            echo "Checking $kernel.ptx"
+            grep -Eq '^\.version[[:space:]]+8\.0$' "$out/$kernel.ptx"
+            grep -Eq '^\.target[[:space:]]+sm_75([,[:space:]]|$)' "$out/$kernel.ptx"
           done
 
       # The standard hosted runner has no NVIDIA GPU. Select host tests explicitly.
