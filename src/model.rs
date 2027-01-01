@@ -598,7 +598,7 @@ impl LlmModel {
             other => {
                 return Err(format!(
                     "Unsupported GGUF architecture '{}'. Supported architectures in FerrousLLM: \
-                     llama, qwen2, qwen3, qwen3moe, qwen35, qwen4exp, lfm2, lfm2moe, gpt-oss, gemma2, gemma3, phi3, deepseek2.",
+                     llama, qwen2, qwen3, qwen3moe, qwen35, qwen35moe, qwen4exp, lfm2, lfm2moe, gpt-oss, gemma2, gemma3, phi3, deepseek2.",
                     other
                 ));
             }
