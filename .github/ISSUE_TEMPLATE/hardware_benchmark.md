@@ -12,9 +12,10 @@ labels: hardware-benchmark
 - **CPU & Threads Used:** (e.g. Ryzen 7 7840HS, `--threads 8`)
 - **System RAM:** (e.g. 16 GB / 32 GB DDR5)
 - **Storage & Filesystem:** (e.g. PCIe Gen4 NVMe SSD, NTFS / ext4 / btrfs)
-- **FerrousLLM Build:** (`v0.4.0` prebuilt `sm_75` or built locally with `FERROUS_CUDA_ARCH=...`)
+- **FerrousLLM Build:** (`v0.5.0` prebuilt `sm_75` or built locally with `FERROUS_CUDA_ARCH=...`)
 
 ## Model & Exact Command Run
+Remove keys, private paths and conversation data. For server runs include the client version, endpoint, context size and flags.
 - **GGUF Model & Quantization:** (e.g. `Qwen3-30B-A3B-Q6_K.gguf` or `Moonlight-16B-A3B.Q2_K.gguf`)
 - **Command:**
 ```bash
@@ -24,5 +25,5 @@ ferrous-llm bench --model ./models/<model.gguf> --max-tokens 64 --ctx 1024 --run
 
 ## Raw `FERROUS-LLM TELEMETRY` Output
 ```text
-Paste the full unedited [load], [mem], [moe], [bench run], and FERROUS-LLM TELEMETRY block here
+Paste the sanitized [load], [mem], [moe], [bench run], and FERROUS-LLM TELEMETRY block here
 ```

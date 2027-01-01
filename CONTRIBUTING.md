@@ -8,7 +8,7 @@ Thank you for your interest in contributing to **FerrousLLM**! Whether you want 
 
 Before opening a Pull Request, please keep these core project principles in mind:
 
-1. **Zero External Cargo Crates:** `Cargo.toml` intentionally has **0** third-party crate dependencies (`std` + Win32/CUDA driver FFI only). Please do not add external Rust crates.
+1. **Zero External Cargo Crates:** `Cargo.toml` intentionally has **0** third-party crate dependencies (`std` + OS/CUDA driver FFI only). Please do not add external Rust crates.
 2. **Verify Math Against FP32 Reference:** Any new quantization format, CUDA kernel, SIMD kernel, or attention/MoE op must include a unit test validating numerical accuracy against an FP32 reference implementation.
 3. **Never Compromise Memory Safety Headroom:** FerrousLLM is built to run safely on constrained consumer laptops (4 GB VRAM + 16 GB RAM). Changes must never cause runaway OS swap thrashing or OOM crashes — always enforce safe VRAM/RAM reserves.
 4. **Honest Benchmarks Only:** Never fake, extrapolate, or cherry-pick numbers. Include cold-start/TTFT, steady-state decode T/s, peak VRAM/RAM, and hardware specs.
@@ -42,15 +42,21 @@ cargo build --release
 # FERROUS_CUDA_ARCH=sm_89 cargo build --release   # RTX 40xx
 # FERROUS_CUDA_ARCH=sm_120 cargo build --release  # RTX 50xx
 
-# Run the full GPU + CPU mathematical, tokenizer & hardening test suite (19 unit tests; +2 Unix direct-I/O tests on Linux)
-cargo test --release -- --nocapture
+# Run the full suite on an NVIDIA machine
+cargo test --release --locked --offline -- --test-threads=1
 ```
 
 ---
 
+### Linux CI on GitHub
+
+[Linux CI](https://github.com/rohitrppatil9188/ferrous-llm/actions/workflows/linux.yml) runs on pull requests targeting `main`, pushes to `main` and `release/**`, and **Run workflow** in Actions. The [job](.github/workflows/linux.yml) installs the CUDA compiler, checks the zero-crate policy, builds with warnings treated as errors, checks all four PTX modules and runs selected CPU tests, including Linux direct I/O. Add new CPU test groups to the selection when needed.
+
+Use an NVIDIA machine for the full suite. For server changes, include the model, context limit and flags used for [client checks](docs/coding-clients.md#reproduce-the-checks). Keep API keys, private prompts and local paths out of reports.
+
 ## Pull Request Checklist
 
 1. Ensure `cargo build --release` succeeds with **0 warnings and 0 errors**.
-2. Ensure `cargo test --release -- --nocapture` passes **100% of unit tests**.
+2. Ensure `cargo test --release --locked --offline -- --test-threads=1` passes **100% of unit tests**.
 3. If modifying inference performance or memory scheduling, include **Before vs. After** live `bench` output on at least one real GGUF model.
 4. Keep commits focused, clean, and free of large model files or temporary logs.

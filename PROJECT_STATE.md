@@ -1,12 +1,24 @@
 # FerrousLLM — Project State
 
-**Updated:** 2026-12-22  
-**Workspace:** `D:\LLM Engine` (`ferrous-llm v0.4.0` — Linux Port + 11 New I-Quants/Legacy Quants + 5 New Model Families)  
+[**v0.5.0**](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.5.0) · 2027-01-01 · [Roadmap](ROADMAP.md)
+
 **Architecture Invariant:** 100% from-scratch pure Rust (`[dependencies]` empty in `Cargo.toml`, `0` third-party crates) + custom CUDA PTX 8.0 (`sm_75`) + AVX-512 VNNI / AVX2 + Direct Unbuffered NVMe I/O (Windows Win32 `FILE_FLAG_NO_BUFFERING` + Linux `O_DIRECT` via PR #1 by `@delandtj`).
 
 ---
 
-## 1. Build, Tests & Verification Status
+## v0.5.0 release verification
+
+| Environment | Checks and results |
+| --- | --- |
+| Windows x64, RTX 3050 4 GB, 16 GB RAM | 84 tests passed in debug and 84 in release, including GPU paths. The Windows executable embeds four CUDA PTX 8.0 modules targeting `sm_75`. |
+| [Linux CI on GitHub](https://github.com/rohitrppatil9188/ferrous-llm/actions/runs/53163246285) | Ubuntu x86-64 built the server and checked all four PTX modules. 65 selected tests passed, including the two Unix direct-read tests. The hosted job excluded 21 tests and did not run inference on a GPU. |
+| LFM2.5 1.2B Instruct Q4_K_M, 2,048 tokens | The official OpenAI and Anthropic Python SDK checks passed. The cached and fresh multi-turn answers matched. Streaming, tool round trips, token counting, queue saturation and cancellation passed. |
+| LFM2.5 8B A1B Q6_K, 32,768 configured positions | The adaptive server grew its cache from 1,024 to 4,096 positions and reduced it on a fresh prompt. With the release README excerpt, the follow-up reused 2,036 of 2,062 input tokens. Oversized input plus output was rejected. After a midstream disconnect, the retry reused zero positions. |
+| OpenCode CLI 2.7.0, LFM2.5 8B | `localchat` returned 42 for 19 + 23 in 8.20 s. With permission for a disposable file, `localbuild` wrote exactly `TULIP` and returned the same text in 34.19 s. File contents were verified separately. Initial sandboxed CLI runs stayed open after completion. Both commands exited normally in a fresh profile outside that sandbox. |
+
+Run the [SDK checks](docs/coding-clients.md#reproduce-the-checks) and [adaptive tests](docs/adaptive-inference.md#reading-measurements) separately. The 8B check used `--adaptive --batch-prefill --max-batch 64 --threads 6 --thermal-guard` on Windows. The OpenCode times are single runs with the server already loaded. Full-window recall, Linux GPU performance and every model/client pairing remain unverified.
+
+## 1. Historical v0.4.0 build, tests and verification
 
 | Check | Status | Verified Output (2026-12-22) |
 | :--- | :---: | :--- |
@@ -15,7 +27,6 @@
 | CUDA 12.0 `ptxas -arch=sm_75` | **PASS** | `4/4` modules (`quant_gemv.ptx`, `ops.ptx`, `attention.ptx`, `qwen4.ptx`) exit code `0`. |
 | `Cargo.toml` Dependency Check | **PASS** | `0` external crates (`[dependencies]` empty). |
 | Non-Regression Check (Existing Models) | **PASS** | `LFM2.5-8B-A1B-Q6_K` and `Qwen3-30B-A3B-Q2_K` (`17*23 -> 391`) verified live on RTX 3050 4 GB post-hardening. |
-| Disk & User GGUF Integrity | **PASS** | Temp downloads in `F:\llm_models_part3\` deleted; all 6 original user GGUFs untouched. |
 
 ---
 
@@ -105,4 +116,4 @@ Nothing below is claimed as real-GGUF verified until downloaded and validated en
 1. **Optimize Dense I-Quant CUDA Kernels:** Add 2-row / warp-register LUT fast paths for `IQ4_XS` / `IQ3_XXS` / `IQ2_XXS` to lift `gemma-2-2b-IQ4_XS` from `16 T/s` toward `60+ T/s`.
 2. **Gemma 4 (`gemma4`) & `qwen35moe` Support:** Implement `gemma4` BPE + PLE + shared-KV layers and `qwen35moe` sparse MoE on the 3-tier engine.
 3. **Dedicated Vision / Multimodal (VL) Milestone:** Pure-Rust image loader + CLIP/SigLIP/Qwen3VL `mmproj` encoder + M-RoPE embedding splicing.
-4. **Platform & Server Expansion (`v0.5.0`):** Vulkan Compute / AMD & Intel GPU support, OpenAI-compatible HTTP server, and Linux `io_uring` async path.
+4. **Platform verification** — Linux NVIDIA runtime tests, Linux packaging, Windows CI and additional client checks. See the [public roadmap](ROADMAP.md) for hardware backends and server follow-ups.

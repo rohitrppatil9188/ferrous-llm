@@ -1,20 +1,49 @@
 # FerrousLLM
 
-**A custom, from-scratch Rust AI engine built to run huge local LLMs fast on normal low-VRAM laptops (4 GB–8 GB GPU) on Windows & Linux.**
+[![Linux CI](https://github.com/rohitrppatil9188/ferrous-llm/actions/workflows/linux.yml/badge.svg?branch=main)](https://github.com/rohitrppatil9188/ferrous-llm/actions/workflows/linux.yml) · [Download v0.5.0](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.5.0) · [Coding clients](docs/coding-clients.md) · [Roadmap](ROADMAP.md)
 
-Most AI tools either choke OS RAM down to `0.00 GB` free when running 16 GB–51 GB models on a 4 GB VRAM / 16 GB RAM laptop, or require hunting through dozens of manual tuning flags to avoid crawling at 1–7 T/s. **FerrousLLM** was built completely from scratch in **pure Rust (0 external crates)** + custom NVIDIA CUDA PTX 8.0 kernels to solve that cleanly out of the box.
+**Run a local GGUF model on a Windows or Linux x86-64 machine with an NVIDIA GPU.** FerrousLLM uses custom CUDA kernels, Rust CPU code and direct SSD reads. It can keep frequently used parts of a mixture-of-experts model in GPU memory and RAM while reading the rest from disk. The engine builds into one executable with zero external Rust crates.
 
-- **Tiny & Zero Setup:** Compiles to a single **`~3.2 MB` binary** — no Python, no PyTorch, no Ollama, no `llama.cpp`, and no CUDA Toolkit needed to run it.
-- **Now on Windows & Linux x86-64:** Native Direct Unbuffered NVMe I/O on both Windows (`FILE_FLAG_NO_BUFFERING`) and **Linux (`O_DIRECT`**, contributed via [PR #1](https://github.com/rohitrppatil9188/ferrous-llm/pull/1) by `@delandtj`, hitting **`38.8–40.9 T/s`** on 25 GB Qwen3-30B Q6_K on an RTX 4070 Linux laptop — beating Ollama!).
-- **13 Model Architectures & 23 GGUF Quantizations:** Now supports **Gemma 2, Gemma 3, Phi-3 / Phi-4, Qwen 3.5 / 3.8, and DeepSeek-V2 / V3 / Moonlight (MLA + 3-Tier MoE)** alongside Llama, Qwen 2/3/4, LFM2/2.5, and GPT-OSS — plus **all 11 low-VRAM I-quants & legacy quants** (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `Q4_1`, `Q5_1`).
-- **Verified Intelligence & Exact Parity:** Matches `llama.cpp b13548` across **170/170** exact tokenizer tests (10 real GGUFs), **46/48** vs `43/48` on our real math/coding/reasoning exam (**12/12** live-executed Python coding tests), and **19/19** automated GPU/CPU/hardening unit tests.
-- **Fast Out-of-the-Box & Zero RAM Choking:** Beats `Ollama v0.40.14` by **`1.7×–2.8×`** and default/auto-fit `llama.cpp` by **`2.3×–3.3×`**. Even against manually **47-config peak-tuned `llama.cpp b13548`**, FerrousLLM wins cold starts (`1.14×–2.47×`), 30B–35B diverse TTFT (`1.4×–4.8×`), 25–51 GB multi-turn chat (`+21%–27%`), native cross-drive split streaming (`--ple`), and preserves **`1.0–5.2 GiB` free Windows RAM** where `mmap` drops to `0.00–0.31 GiB`.
+## New in v0.5.0
+
+- **Keep one model loaded.** Use `serve` for streaming chat, raw completions, stateless OpenAI Responses and Anthropic Messages. A bounded queue protects the single inference worker. [See the API examples](#serve-a-model-locally).
+- **Use your own coding client.** [Configure OpenCode](docs/coding-clients.md#opencode-2) with a text-only `localchat` agent and a `localbuild` agent that asks for permission. The model requests a tool, the client approves and runs it, and the result goes back to the model. The guide also covers experimental Codex, Claude Code and Hermes setups.
+- **Grow the conversation cache as you go.** [Adaptive inference](docs/adaptive-inference.md) lets supported models start small and make room for more history when needed. The default remains 2,048 tokens. LFM2 and Qwen3 can reach 65,536 if the model and available memory allow it.
+- **Check Linux changes automatically.** [GitHub Actions](https://github.com/rohitrppatil9188/ferrous-llm/actions/workflows/linux.yml) builds the engine, compiles four CUDA modules and runs CPU tests on Ubuntu. Testing generation still requires an NVIDIA GPU.
+
+### Start a local server on Windows
+
+Download the [Windows x64 executable](https://github.com/rohitrppatil9188/ferrous-llm/releases/download/v0.5.0/ferrous-llm-v0.5.0-win-x64.exe) and [a supported GGUF](#how-to-run-local-models). With the example model in `.\models`, run this in PowerShell.
+
+```powershell
+.\ferrous-llm-v0.5.0-win-x64.exe serve --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --ctx-size 32768 --adaptive --batch-prefill --max-queue 1 --api-key local
+```
+
+Wait for the server URL. In a second PowerShell window, check the loaded model and send a message.
+
+```powershell
+$headers = @{ Authorization = 'Bearer local' }
+$api = 'http://127.0.0.1:8080/v1'
+$model = (Invoke-RestMethod "$api/models" -Headers $headers).data[0].id
+$body = @{
+    model = $model
+    messages = @(@{ role = 'user'; content = 'What causes tides? Answer in one sentence.' })
+    enable_thinking = $false
+    max_tokens = 256
+} | ConvertTo-Json -Depth 5
+$reply = Invoke-RestMethod "$api/chat/completions" -Method Post -ContentType 'application/json' -Headers $headers -Body $body
+$reply.choices[0].message.content
+```
+
+This short example disables reasoning for the request. With reasoning enabled, a model can use its entire output allowance before sending visible text. Check `finish_reason` and increase the output limit if needed.
+
+Keep this example on localhost. The demonstration key is public. Use Ctrl+C to stop the server. For Linux, [build from source](#option-b--build-from-source-windows--linux-x86-64) and use the [shell examples](#serve-a-model-locally).
 
 ![FerrousLLM v0.4.0 Supported Models, 23 Quantizations & Linux Support](benchmarks/v0.4.0_models_and_quants.png)
 
 ---
 
-## Supported Model Architectures & Quantizations (`v0.4.0`)
+## Supported Model Architectures & Quantizations
 
 Every newly added architecture and quantization in `v0.4.0` was downloaded as a real GGUF, run end-to-end on a 4 GB RTX 3050 / 16 GB RAM laptop, and verified against `llama.cpp b13548` (raw logs archived in [`benchmarks/raw_logs_part3/`](benchmarks/raw_logs_part3/)).
 
@@ -22,12 +51,12 @@ Every newly added architecture and quantization in `v0.4.0` was downloaded as a 
 
 | Architecture (`general.architecture`) | Model Family | Real GGUF Verified | Parity vs `llama.cpp b13548` | Verified Laptop Speed (`RTX 3050 4 GB`, `ctx=1024`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **`gemma2`** *(New)* | Google Gemma 2 | `gemma-2-2b-it-IQ4_XS` (`1.46 GiB`) | `15/15` SPM tok, **Top-5 `5/5` exact** raw & chat (`391`) | `16.05 T/s`, TTFT `1387 ms`, RAM `208 MiB` |
-| **`gemma3`** *(New)* | Google Gemma 3 | `gemma-3-1b-it-Q4_K_M` (`0.75 GiB`) | `15/15` SPM tok, **Top-5 `5/5` exact** raw (`201/233`), Top-3 chat | **`142.63 T/s`** (steady `143.47`), TTFT **`62.9 ms`**, RAM `211 MiB` |
-| **`phi3`** *(New)* | Microsoft Phi-3 / Phi-4 | `Phi-4-mini-instruct-Q4_K_M` (`2.32 GiB`) | `15/15` o200k tok, **Top-5 `5/5` exact**, **`218/218` chars 100%** | **`59.59 T/s`** (steady `59.75`), TTFT **`91.8 ms`**, RAM `223 MiB` |
-| **`qwen35`** *(New)* | Qwen 3.5 / 3.8 Hybrid-Dense | `Qwen3.5-0.8B-Q4_K_M` (`0.50 GiB`) | `15/15` tok, **`211/211` chars 100%** raw, Top-5 `5/5` chat | **`172.49 T/s`** (steady `180.49`), TTFT **`26.4 ms`**, RAM `741 MiB` |
-| **`deepseek2`** *(New — Absorbed MLA)* | DeepSeek-V3 / R1 / Moonlight | `Moonlight-16B-A3B.Q2_K` (`6.13 GiB`) | `15/15` kimi-k2 tok, Top-4 (1tok), **`130/130` chat chars 100%** | **`14.27 T/s`** (steady `15.29`), 3-tier 16B MoE, RAM `2.85 GiB` |
-| **`deepseek2`** *(New — Unabsorbed MLA)* | DeepSeek-V2 / V2-Lite + YaRN | `DeepSeek-V2-Lite-Chat.Q2_K` (`5.99 GiB`) | `15/15` tok, **Top-5 `5/5` exact** (1tok), solves `17*23=391` | **`11.46 T/s`** (steady `13.07`), 3-tier 16B MoE, RAM `3.51 GiB` |
+| **`gemma2`** | Google Gemma 2 | `gemma-2-2b-it-IQ4_XS` (`1.46 GiB`) | `15/15` SPM tok, **Top-5 `5/5` exact** raw & chat (`391`) | `16.05 T/s`, TTFT `1387 ms`, RAM `208 MiB` |
+| **`gemma3`** | Google Gemma 3 | `gemma-3-1b-it-Q4_K_M` (`0.75 GiB`) | `15/15` SPM tok, **Top-5 `5/5` exact** raw (`201/233`), Top-3 chat | **`142.63 T/s`** (steady `143.47`), TTFT **`62.9 ms`**, RAM `211 MiB` |
+| **`phi3`** | Microsoft Phi-3 / Phi-4 | `Phi-4-mini-instruct-Q4_K_M` (`2.32 GiB`) | `15/15` o200k tok, **Top-5 `5/5` exact**, **`218/218` chars 100%** | **`59.59 T/s`** (steady `59.75`), TTFT **`91.8 ms`**, RAM `223 MiB` |
+| **`qwen35`** | Qwen 3.5 / 3.8 Hybrid-Dense | `Qwen3.5-0.8B-Q4_K_M` (`0.50 GiB`) | `15/15` tok, **`211/211` chars 100%** raw, Top-5 `5/5` chat | **`172.49 T/s`** (steady `180.49`), TTFT **`26.4 ms`**, RAM `741 MiB` |
+| **`deepseek2`** *(Absorbed MLA)* | DeepSeek-V3 / R1 / Moonlight | `Moonlight-16B-A3B.Q2_K` (`6.13 GiB`) | `15/15` kimi-k2 tok, Top-4 (1tok), **`130/130` chat chars 100%** | **`14.27 T/s`** (steady `15.29`), 3-tier 16B MoE, RAM `2.85 GiB` |
+| **`deepseek2`** *(Unabsorbed MLA)* | DeepSeek-V2 / V2-Lite + YaRN | `DeepSeek-V2-Lite-Chat.Q2_K` (`5.99 GiB`) | `15/15` tok, **Top-5 `5/5` exact** (1tok), solves `17*23=391` | **`11.46 T/s`** (steady `13.07`), 3-tier 16B MoE, RAM `3.51 GiB` |
 | **`qwen4exp`** | Qwen4-35B-A3B (Engram + MTP/DFlash2) | `Qwen4-35B-A3B-UD-Q6_K` (`47.45 GiB`) | `20/20` tok, `11/12` quality exam, native cross-drive `--ple` | **`6.04–6.45 T/s`** cold / **`5.23 T/s`** Div-6 / **`5.40 T/s`** chat |
 | **`qwen3moe`** | Qwen3-MoE (e.g., 30B-A3B) | `Qwen3-30B-A3B` (`Q2_K` & `Q6_K`) | `40/40` tok, `23/24` quality exam | **`25.4–29.6 T/s`** (`Q2_K`) / **`6.61 T/s`** cold (`Q6_K`) |
 | **`lfm2` / `lfm2moe`** | LiquidAI LFM2 / LFM2.5-MoE | `LFM2.5-8B-A1B-Q6_K` (`6.48 GiB`) | `20/20` tok, **`12/12`** quality exam | **`33.6 T/s`** Div-6 / **`36.0 T/s`** chat (`3.87 GiB` RAM) |
@@ -38,14 +67,16 @@ Every newly added architecture and quantization in `v0.4.0` was downloaded as a 
 
 | Category | Formats | Notes |
 | :--- | :--- | :--- |
-| **NEW Ultra-Low-VRAM I-Quants (`9`)** | `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, **`IQ4_NL`** *(+ fused MoE CUDA kernels)* | `12/12` real GGUFs Top-1 verified vs `llama.cpp b13548` (incl. HuggingFace `unsloth/Qwen3-0.6B-UD-IQ1_S` Top-5 `5/5` exact); CPU-vs-GPU Q8_1 err `<= 1.88e-6`. |
-| **NEW Legacy Quants (`2`)** | `Q4_1`, `Q5_1` | Real-GGUF verified (`139/139` & `138/138` chars exact vs `llama.cpp`). |
+| **Ultra-Low-VRAM I-Quants (`9`)** | `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, **`IQ4_NL`** *(+ fused MoE CUDA kernels)* | `12/12` real GGUFs Top-1 verified vs `llama.cpp b13548` (incl. HuggingFace `unsloth/Qwen3-0.6B-UD-IQ1_S` Top-5 `5/5` exact); CPU-vs-GPU Q8_1 err `<= 1.88e-6`. |
+| **Legacy Quants (`2`)** | `Q4_1`, `Q5_1` | Real-GGUF verified (`139/139` & `138/138` chars exact vs `llama.cpp`). |
 | **K-Quants (`5`)** | `Q2_K`, `Q3_K`, `Q4_K` (`Q4_K_M` / `Q4_K_S`), `Q5_K`, `Q6_K` | Hand-tuned 2-row AVX-512 VNNI / AVX2 + fused batched/indirect GPU MoE kernels. |
 | **Standard & Float (`7`)** | `Q4_0`, `Q5_0`, `Q8_0`, `MXFP4`, `F16`, `BF16`, `F32` | Full CPU + CUDA PTX support. |
 
 ---
 
-## Honest V2 Apples-to-Apples Benchmarks
+## Historical V2 CLI benchmarks
+
+These runs used a 1,024-token window. A coding client sends additional instructions, tools and history. Compare prompt time, generation speed and completed actions separately. **Min Free OS RAM** is the lowest amount of system RAM still available during a run. Both Windows engines started on the same 16 GB laptop.
 
 ![FerrousLLM Honest V2 Benchmarks, RAM Headroom & Intelligence Parity](benchmarks/benchmark_v2_comparison.png)
 
@@ -82,10 +113,11 @@ Measured on Arch Linux (Ryzen AI 9 HX 370, btrfs on NVMe, `O_DIRECT`, 4 diverse 
 
 ## How to Run Local Models
 
-### Option A — Prebuilt Windows Binary (Ready in 60 Seconds)
+### Option A — Prebuilt Windows Binary
 
-**Step 1 — Download the prebuilt engine (`~3.2 MB`):**  
-Go to [**Releases → v0.4.1**](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.4.1) and download **`ferrous-llm-v0.4.1-win-x64.exe`**.
+**Step 1 — Download the engine**
+
+Get `ferrous-llm-v0.5.0-win-x64.exe` and `SHA256SUMS.txt` from [v0.5.0](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.5.0). Compare `(Get-FileHash .\ferrous-llm-v0.5.0-win-x64.exe).Hash` with the listed SHA-256 before running it.
 
 **Step 2 — Download any supported GGUF model (examples):**
 ```powershell
@@ -104,13 +136,13 @@ curl.exe -L --progress-bar -o .\models\gemma-3-1b-it-Q4_K_M.gguf "https://huggin
 **Step 3 — Chat, Run, or Benchmark:**
 ```powershell
 # 1) Interactive live-streaming chat (recommended!)
-.\ferrous-llm-v0.4.1-win-x64.exe chat --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --ctx 1024 --threads 6
+.\ferrous-llm-v0.5.0-win-x64.exe chat --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --ctx 1024 --threads 6
 
 # 2) Single prompt
-.\ferrous-llm-v0.4.1-win-x64.exe run --model .\models\gemma-3-1b-it-Q4_K_M.gguf --prompt "Explain quantum computing simply." --chat --max-tokens 128 --ctx 1024 --threads 6
+.\ferrous-llm-v0.5.0-win-x64.exe run --model .\models\gemma-3-1b-it-Q4_K_M.gguf --prompt "Explain quantum computing simply." --chat --max-tokens 128 --ctx 1024 --threads 6
 
 # 3) Speed & memory telemetry benchmark
-.\ferrous-llm-v0.4.1-win-x64.exe bench --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --max-tokens 64 --ctx 1024 --runs 3 --chat --threads 6
+.\ferrous-llm-v0.5.0-win-x64.exe bench --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --max-tokens 64 --ctx 1024 --runs 3 --chat --threads 6
 ```
 
 *(In chat mode: `/think` toggles reasoning, `/stats` shows speed & cache hit rates, `/clear` resets chat while keeping experts warm in VRAM, `/exit` quits.)*
@@ -140,6 +172,49 @@ cargo test --release -- --nocapture
 
 *(Optional native GPU tuning: set `FERROUS_CUDA_ARCH=sm_86` for RTX 30xx, `sm_89` for RTX 40xx, or `sm_120` for RTX 50xx before `cargo build --release`.)*
 
+### Serve a model locally
+
+Start the Windows executable above or use this example with a source build. The two commands below for chat and raw completions use the model ID from `/v1/models`.
+
+```sh
+./target/release/ferrous-llm serve --model ./models/LFM2.5-8B-A1B-Q6_K.gguf --host 127.0.0.1 --port 8080 --ctx-size 2048 --max-queue 4 --api-key local
+```
+
+Wait for the server URL. In a second terminal, use the model ID from `/v1/models` (the GGUF filename without its last extension). On Windows use `curl.exe` in PowerShell 7.
+
+```sh
+curl -H 'Authorization: Bearer local' http://127.0.0.1:8080/health
+curl -H 'Authorization: Bearer local' http://127.0.0.1:8080/v1/models
+curl -N -H 'Authorization: Bearer local' http://127.0.0.1:8080/v1/chat/completions --json '{"model":"LFM2.5-8B-A1B-Q6_K","enable_thinking":false,"messages":[{"role":"user","content":"Explain tidal power briefly."}],"max_completion_tokens":256,"stream":true}'
+curl -H 'Authorization: Bearer local' http://127.0.0.1:8080/v1/completions --json '{"model":"LFM2.5-8B-A1B-Q6_K","prompt":"The capital of Japan is","temperature":0,"max_tokens":16,"stream":false}'
+```
+
+The official OpenAI Python SDK can use the local URL directly. Python is optional and runs only on the client.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="local")
+model = client.models.list().data[0].id
+messages = [{"role": "user", "content": "What is a transformer in electrical engineering?"}]
+first = client.chat.completions.create(model=model, messages=messages, temperature=0, extra_body={"enable_thinking": False})
+messages.append(first.choices[0].message.model_dump(exclude_none=True))
+messages.append({"role": "user", "content": "Give one practical example."})
+for part in client.chat.completions.create(model=model, messages=messages, stream=True, extra_body={"enable_thinking": False}):
+    if part.choices:
+        print(part.choices[0].delta.content or "", end="", flush=True)
+```
+
+- Send the full conversation each time. Leading system and developer instructions are combined in order. Consecutive user messages, including a compaction instruction, stay together. Text content and text parts are supported. Use `enable_thinking` or `chat_template_kwargs.enable_thinking` for templates with a reasoning switch. Chat Completions separates tagged output into `reasoning_content` and `content`.
+- The Chat Completions and Completions routes accept `temperature`, `top_p`, `seed`, one of `max_tokens` or `max_completion_tokens`, and up to four stop strings. The default generation limit is 512 tokens or the remaining context, whichever is smaller. Explicit limits must fit. Streaming uses SSE through `data: [DONE]`. Request `stream_options.include_usage` for a final usage chunk.
+- One loaded model serves one generation at a time. Validated requests enter a FIFO with up to 32 waiting slots (default 4, zero disables waiting). A full queue returns 429 and a retry delay. Low headroom or exhausted HTTP readers return 503. Check `/health` for free MiB, active work and queue depth. Disconnecting stops work at a model step boundary. Ctrl+C stops the server.
+- By default the server fixes expert placement and adds CPU results in expert order for repeatability. Chat replays one token at a time. On LFM2 and Qwen3, `--batch-prefill` groups full blocks before the first assistant turn. Raw completions use batched prefill. Normal CLI inference keeps its own scheduling.
+- For interactive use, `--adaptive` starts the conversation cache small, grows it on demand and moves frequently used experts to the GPU. RAM capacity can change as other apps open and close. Add `--batch-prefill` to batch new input across turns. These options can change numerical results and generated text, even at temperature zero. Leave both off for the default reproducible mode. See [Adaptive inference](docs/adaptive-inference.md) for memory requirements, measurements and experimental options.
+- `--ctx-size` (alias `--ctx`) defaults to 2048. The ceilings are 65536 for LFM2 and Qwen3, 2048 for Qwen4 and 8192 otherwise. Model metadata and memory can impose lower limits. A model with a 40960-token window stays at that limit. Check `context_length` on `/health` or `/v1/models`. Use `--ram-mb` and `--vram-mb` to reduce cache budgets. See [memory and timing](docs/coding-clients.md#memory-and-timing) for long-context behavior, cache reuse and safety limits.
+- Use fixed-length HTTP/1.1 bodies up to 1 MiB, one completion per request. Rendered prompts and tokenizer work have separate bounds. Connections close after the response. Images, chunked request bodies and TLS are unsupported. Loopback is the default. An API key is optional on loopback and required elsewhere. The sample key is for local testing only. Keep unencrypted traffic on a trusted machine.
+- [Connect a coding client](docs/coding-clients.md) for function tools, stateless OpenAI Responses and Anthropic Messages. The client owns permissions and executes tools. FerrousLLM never executes a generated command.
+- To run the live checks, start a dedicated instance with `--max-queue 1 --api-key local`. Install `openai` in a separate Python environment and run `python scripts/test_serve.py`. The checks submit real requests, including an intentional overload and client disconnect.
+
 ---
 
 ## Honest Scope & Intentionally Deferred Items
@@ -153,33 +228,19 @@ We never claim support for an architecture or quantization until a real GGUF is 
 
 ---
 
-## Under the Hood: 3-Tier Per-Expert Memory Engine
+## How mixture-of-experts models use memory
 
-```
-+-----------------------------------------------------------------------+
-|  Tier 0 — GPU VRAM (Safe Auto-Budget, ~180+ GB/s GDDR6)               |
-|  • Keeps 100% of Attention / MLA / GDN / ShortConv / Shared on GPU    |
-|  • Dynamic per-expert LFU/LRU hot-cache across ALL layers             |
-|    (achieves 55%–85% VRAM hit rate using only 8%–41% of experts!)     |
-+-----------------------------------^-----------------------------------+
-                                    | Async PCIe Swap-Demote (0 stalls)
-+-----------------------------------v-----------------------------------+
-|  Tier 1 — Bounded System RAM Cache (AVX-512 VNNI / AVX2 on CPU)       |
-|  • Auto-sized to preserve OS RAM headroom (zero swap thrashing!)      |
-|  • 4K-aligned slabs act as zero-copy Direct I/O targets               |
-+-----------------------------------^-----------------------------------+
-                                    | QD=6..32 Overlapped Direct I/O
-+-----------------------------------v-----------------------------------+
-|  Tier 2 — NVMe SSD Streaming (Win32 NO_BUFFERING / Linux O_DIRECT)    |
-|  • Bypasses OS page cache completely (zero RAM bloat!)                |
-|  • 5 us GPU shadow-router prefetches Layer l+1 cold misses early      |
-|  • Qwen4's 21.8 GB Engram streams directly from SSD (0 MiB RAM/VRAM!) |
-+-----------------------------------------------------------------------+
-```
+| Where | What happens during inference |
+| --- | --- |
+| GPU memory | CUDA runs the attention and model kernels. With `--adaptive`, the attention cache can reclaim space from the GPU expert cache as the conversation grows. |
+| System RAM | CPU workers can compute experts held in RAM. The adaptive server can shrink the cache to protect OS headroom. With `--backing`, a matching RAM copy can save a return transfer when the GPU evicts an expert. |
+| NVMe SSD | The GGUF stays on disk. The engine reads missing weights through Windows unbuffered I/O or Linux `O_DIRECT` where supported. A missed prediction still triggers the required read. |
+
+The actual router always selects the experts. [Experimental lookahead and speculation](docs/adaptive-inference.md#experimental-switches) default to off. Extra movement can outweigh any savings, so check end-to-end time and the answer on your hardware.
 
 ### Architecture & Engineering Docs
 - **[ROADMAP.md](ROADMAP.md)** — **Public 6-Part Roadmap**, shipped milestones, and upcoming engineering tracks
-- **[PROJECT_STATE.md](PROJECT_STATE.md)** — Verified `v0.4.0` quantization & architecture matrices, parity proof, adversarial hardening summary, and roadmap
+- **[PROJECT_STATE.md](PROJECT_STATE.md)** — v0.5.0 release checks and historical architecture, quantization and benchmark matrices
 - **[BENCHMARKS_V2.md](BENCHMARKS_V2.md)** — Fair V2 apples-to-apples benchmarks, 47-config `llama.cpp b13548` tuning sweep, fixed Ollama tests, and 48-task Intelligence Parity scorecard
 - [DESIGN.md](DESIGN.md) — Engine architecture, memory hierarchy, and hardware roofline analysis
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Zero-crate contributor guidelines & Windows/Linux build instructions
@@ -189,7 +250,7 @@ We never claim support for an architecture or quantization until a real GGUF is 
 
 ## Roadmap & Community
 
-FerrousLLM is developed openly along a **6-Part Public Roadmap** (Parts 1 & 3 shipped, Part 4 Linux port shipped via [PR #1](https://github.com/rohitrppatil9188/ferrous-llm/pull/1) by `@delandtj`; Part 2 OpenAI-compatible `serve` mode, Part 4 CI/polish, Part 5 dense I-quant/TTFT optimization, and Part 6 reproducible benchmarks & v1.0 launch up next):
+The [six-part roadmap](ROADMAP.md) tracks the released local server, client verification, automated Linux checks, model support and performance work. The Linux port started with [PR #1](https://github.com/rohitrppatil9188/ferrous-llm/pull/1) by @delandtj.
 
 - **Full Roadmap:** [ROADMAP.md](ROADMAP.md) • [**Live Project Board**](https://github.com/users/rohitrppatil9188/projects/1) • [Milestones](https://github.com/rohitrppatil9188/ferrous-llm/milestones)
 - **Community Discussions:** [Roadmap Announcement (#14)](https://github.com/rohitrppatil9188/ferrous-llm/discussions/14) • [Share Your GPU/RAM Benchmarks (#15)](https://github.com/rohitrppatil9188/ferrous-llm/discussions/15) • [Feature & Model Votes (#16)](https://github.com/rohitrppatil9188/ferrous-llm/discussions/16)
