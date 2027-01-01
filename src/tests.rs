@@ -118,10 +118,12 @@ fn test_avx_vnni_rows_vs_fp32() {
         x[32..64].fill(0.0);
         let mut q = Vec::new();
         quantize_f32_to_cpu_q8(&x, &mut q);
-        let expected: f32 = w.iter().enumerate().map(|(i, v)| {
+        // The scalar Q6_K fallback reads x, so give it the same activations as the SIMD paths.
+        for (i, value) in x.iter_mut().enumerate() {
             let block = &q[i / 32];
-            v * (block.qs[i % 32] as f32 * block.d)
-        }).sum();
+            *value = block.qs[i % 32] as f32 * block.d;
+        }
+        let expected: f32 = w.iter().zip(&x).map(|(a, b)| a * b).sum();
         let mut out = [0.0; 2];
         let zeros = vec![0.0; k];
         let zero_q = vec![CpuQ8Block::default(); k / 32];
