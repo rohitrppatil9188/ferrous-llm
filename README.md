@@ -1,12 +1,26 @@
 # FerrousLLM
 
-**A custom, from-scratch Rust AI engine built to run huge local LLMs fast on normal low-VRAM laptops (4 GB–8 GB GPU) on Windows & Linux.**
+**Run local LLMs larger than your GPU memory and system RAM combined.**
 
-We ran **Qwen4-35B (50.95 GB)** on a laptop with **4 GB of VRAM and 16 GB of RAM**. FerrousLLM keeps frequently used experts in GPU memory and system RAM, then reads the rest from the NVMe SSD as needed.
+FerrousLLM is a **custom inference engine built from scratch in Rust** for low-VRAM laptops running Windows or Linux.<br>
+It pairs **custom NVIDIA CUDA kernels** with CPU workers and direct SSD reads, using **zero external Rust crates**.<br>
+Its [three-tier memory system](#how-mixture-of-experts-models-use-memory) spreads the weights of large mixture-of-experts models across **VRAM, system RAM and an NVMe SSD**.
+
+### How the three memory tiers work
+
+A mixture-of-experts model selects a few specialized parts of the network, called experts, for each token. FerrousLLM can run every selected expert without loading the entire model into memory.
+
+- **GPU memory (VRAM)** holds frequently used experts so the GPU can run them immediately.
+- **System memory (RAM)** holds more experts. The CPU can run them directly, saving the time it takes to copy their weights to the GPU.
+- **NVMe SSD** stores the full model. When a required expert is missing from both caches, FerrousLLM reads its weights directly from the model file.
+
+### What that means on a laptop
+
+We ran **Qwen4-35B (50.95 GB)** on an RTX 3050 laptop with **4 GB of VRAM and 16 GB of RAM**. It generated **5.40 tokens/s** in our four-turn chat test.
 
 On that same RTX 3050 laptop, FerrousLLM generated tokens **2.78× as fast as Ollama** with LFM2.5-8B-A1B Q6_K. Our [six-prompt benchmark](BENCHMARKS_V2.md) measured **33.64 tokens/s** for FerrousLLM, **12.10** for Ollama v0.40.14 and **31.13–35.30** across tuned `llama.cpp` runs at 1,024 tokens of context.
 
-**Pure Rust, zero external crates and custom NVIDIA CUDA kernels.** The 3.88 MB Windows executable supports [13 model architectures and 23 GGUF formats](#supported-model-architectures--quantizations). Bring a supported NVIDIA driver and a model file. No Python, PyTorch, Ollama, `llama.cpp` or CUDA Toolkit required.
+The **3.88 MB Windows executable** supports [13 model architectures and 23 GGUF formats](#supported-model-architectures--quantizations). Bring a supported NVIDIA driver and a model file. No Python, PyTorch, Ollama, `llama.cpp` or CUDA Toolkit required.
 
 [![Linux CI](https://github.com/rohitrppatil9188/ferrous-llm/actions/workflows/linux.yml/badge.svg?branch=main)](https://github.com/rohitrppatil9188/ferrous-llm/actions/workflows/linux.yml) · [Download v0.5.0](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.5.0) · [Coding clients](docs/coding-clients.md) · [Roadmap](ROADMAP.md)
 
