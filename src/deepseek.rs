@@ -723,6 +723,7 @@ impl DeepSeekModel {
                 max_down_exp_bytes,
                 cfg.n_layers,
                 cfg.n_experts,
+                total_moe_experts,
                 opts.elastic,
             )?;
 
