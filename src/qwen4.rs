@@ -746,6 +746,10 @@ fn build_expert_locs(g: &GgufFile, il: usize, n_exp: usize) -> Result<(GgmlType,
 }
 
 impl Qwen4Model {
+    pub(crate) fn expert_slots(&self) -> usize {
+        self.ram_exp_cache.capacity_slots()
+    }
+
     pub fn load<P: AsRef<Path>>(
         path: P,
         ple_override: Option<&str>,
@@ -1077,8 +1081,9 @@ impl Qwen4Model {
         let moe_type_pairs = layers.iter().map(|l| (l.moe_gate_ty, l.moe_down_ty)).collect::<std::collections::HashSet<_>>().len();
         let graph_reserve = graph_batches * (cfg.n_layers * 300 + moe_type_pairs * 6 * 100 + 2048) * 1024;
         let live_free = cuda.mem_info().map(|(f, _)| f.saturating_sub(64 * 1024 * 1024 + graph_reserve)).unwrap_or(usize::MAX);
-        let rem_vram = vram_budget.saturating_sub(used_vram).min(live_free);
-        let vram_exp_cache = VramExpertCache::new(
+        let rem_vram = if opts.fixed_experts && !opts.preload { 0 }
+            else { vram_budget.saturating_sub(used_vram).min(live_free) };
+        let vram_exp_cache = VramExpertCache::with_policy(
             &cuda,
             rem_vram,
             max_g_bytes,
@@ -1086,15 +1091,17 @@ impl Qwen4Model {
             max_d_bytes,
             cfg.n_layers,
             cfg.n_experts,
+            opts.elastic,
         )?;
         let total_exps = cfg.n_layers * cfg.n_experts;
         let main_ram_budget = ram_budget.saturating_sub(mtp_ram_reserved).max(512 * 1024 * 1024);
-        let ram_exp_cache = RamExpertCache::new(
+        let ram_exp_cache = RamExpertCache::with_policy(
             main_ram_budget,
             max_g_bytes,
             max_u_bytes,
             max_d_bytes,
             total_exps,
+            opts.elastic,
         )?;
         let nvme_reader = DirectNvmeReader::open(path.as_ref(), 0)?;
 
@@ -1180,6 +1187,8 @@ impl Qwen4Model {
             mtp_post_graphs: HashMap::new(),
             mtp_kv_only_graphs: HashMap::new(),
         };
+        model.vram_exp_cache.fixed_placement = opts.fixed_experts;
+        if opts.fixed_experts { model.shadow_prefetch_en = false; }
         if opts.preload {
             model.prewarm_moe_caches()?;
             eprintln!("[load] Total ready (with prewarm) in {:.2}s", dur_s(t0.elapsed()));
@@ -1195,9 +1204,10 @@ impl Qwen4Model {
         let dim = self.cfg.dim;
         let total = self.layers.len() * n_exp;
         let v_slots = self.vram_exp_cache.num_slots;
-        let r_slots = self.ram_exp_cache.capacity_slots();
+        let mut r_slots = self.ram_exp_cache.capacity_slots();
         if (v_slots + r_slots) * 100 < total * 70 {
-            return Ok(());
+            if !self.vram_exp_cache.fixed_placement { return Ok(()); }
+            r_slots = 0;
         }
         let t0 = Instant::now();
 
@@ -1281,6 +1291,32 @@ impl Qwen4Model {
             vram_plan.len(), ram_plan.len(), total, gb, dt, gb / dt.max(1e-6),
         );
         Ok(())
+    }
+
+    pub(crate) fn cache_window(&mut self) -> crate::elastic::Window<'_> {
+        crate::elastic::Window {
+            device: self.attn_k_caches.iter_mut().chain(&mut self.attn_v_caches).collect(),
+            host: Vec::new(),
+            pool: Some(&mut self.vram_exp_cache),
+            capacity: &mut self.max_seq,
+            pos: self.kv_pos,
+        }
+    }
+
+    pub(crate) fn drain_transfers(&mut self) -> Result<(),String> {
+        self.finish_pending_prefetch(&[],None,false)?;
+        self.flush_pending_demote()?;
+        self.cuda.sync()
+    }
+
+    pub(crate) fn invalidate_kv_graphs(&mut self) {
+        for (_,graph) in self.trunk_graphs.drain() {
+            self.cuda.graph_exec_destroy(graph);
+        }
+    }
+
+    pub(crate) fn cache_ram(&mut self) -> Option<&mut RamExpertCache> {
+        Some(&mut self.ram_exp_cache)
     }
 
     pub fn reset_cache(&mut self) -> Result<(), String> {
@@ -2067,7 +2103,8 @@ impl Qwen4Model {
             }
 
             // Overlap CPU RAM + shadow-prefetched hits while NVMe DMA Wave 0 is in flight!
-            let mut delta_initialized = !cpu_ram_hits.is_empty();
+            let ordered = self.vram_exp_cache.fixed_placement;
+            let mut delta_initialized = !ordered && !cpu_ram_hits.is_empty();
             if delta_initialized {
                 let tc = Instant::now();
                 Self::run_cpu_moe_jobs(
@@ -2119,13 +2156,15 @@ impl Qwen4Model {
                 }
 
                 let tc2 = Instant::now();
-                Self::run_cpu_moe_jobs(
-                    &self.cpu_pool, &self.ram_exp_cache, &self.layers[l].moe_expert_locs,
-                    g_ty, u_ty, d_ty, dim, effn, b_cnt,
-                    self.scratch.h_cur.as_f32_slice(), &mut self.cpu_q8_x, &mut self.cpu_q8_mid,
-                    &mut self.cpu_gate, self.scratch.h_moe_delta.as_f32_mut_slice(),
-                    &wave_jobs, !delta_initialized,
-                );
+                if !ordered {
+                    Self::run_cpu_moe_jobs(
+                        &self.cpu_pool, &self.ram_exp_cache, &self.layers[l].moe_expert_locs,
+                        g_ty, u_ty, d_ty, dim, effn, b_cnt,
+                        self.scratch.h_cur.as_f32_slice(), &mut self.cpu_q8_x, &mut self.cpu_q8_mid,
+                        &mut self.cpu_gate, self.scratch.h_moe_delta.as_f32_mut_slice(),
+                        &wave_jobs, !delta_initialized,
+                    );
+                }
                 delta_initialized = true;
                 t_cpu_s += dur_s(tc2.elapsed());
                 nvme_arrived_all.extend(wave_jobs);
@@ -2145,6 +2184,16 @@ impl Qwen4Model {
 
             let mut all = cpu_ram_hits;
             all.extend(nvme_arrived_all);
+            if ordered {
+                all.sort_unstable_by_key(|job| job.0);
+                Self::run_cpu_moe_jobs(
+                    &self.cpu_pool, &self.ram_exp_cache, &self.layers[l].moe_expert_locs,
+                    g_ty, u_ty, d_ty, dim, effn, b_cnt,
+                    self.scratch.h_cur.as_f32_slice(), &mut self.cpu_q8_x, &mut self.cpu_q8_mid,
+                    &mut self.cpu_gate, self.scratch.h_moe_delta.as_f32_mut_slice(),
+                    &all, true,
+                );
+            }
             cpu_all_jobs = all;
         }
 
@@ -2162,7 +2211,7 @@ impl Qwen4Model {
 
         // Dynamic Async Hot-Expert Promotion + Pipelined Swap-Demote
         // Prioritize multi-token batch-shared hot experts first; scale promo rate with verify batch B!
-        if !cpu_all_jobs.is_empty() {
+        if !self.vram_exp_cache.fixed_placement && !cpu_all_jobs.is_empty() {
             let t_prom = Instant::now();
             if b_cnt > 1 && cpu_all_jobs.len() > 1 {
                 cpu_all_jobs.sort_unstable_by(|a, b| b.2.len().cmp(&a.2.len()));
@@ -3383,6 +3432,10 @@ impl Qwen4Model {
             }
         }
 
+        if generated.len() < max_new_tokens && self.kv_pos + 1 >= self.max_seq
+            && !generated.last().is_some_and(|&id| self.tokenizer.is_stop(id)) {
+            eprintln!("[context] Reply reached the configured context limit.");
+        }
         let total_dec_s = dur_s(t_dec.elapsed());
         let dec_n = generated.len().saturating_sub(1);
         stats.decode_tokens = dec_n;

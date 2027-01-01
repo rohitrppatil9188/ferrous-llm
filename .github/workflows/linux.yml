@@ -1,0 +1,76 @@
+name: Linux CI
+
+on:
+  push:
+    branches: [main, 'release/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Ubuntu x86-64 / build and CPU tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: never
+      CUDA_PATH: /usr/local/cuda-12.0
+      FERROUS_CUDA_ARCH: sm_75
+      RUSTFLAGS: -Dwarnings
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Verify the Rust dependency policy
+        run: |
+          rustc --version
+          cargo metadata --format-version 1 --locked --offline --no-deps |
+            jq -e '(.packages | length) == 1 and (.packages[0].dependencies | length) == 0'
+
+      - name: Install the CUDA 12.0 compiler without a driver
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --retry 3 -o cuda-keyring.deb \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          echo 'd93190d50b98ad4699ff40f4f7af50f16a76dac3bb8da1eaaf366d47898ff8df  cuda-keyring.deb' | sha256sum -c -
+          sudo dpkg -i cuda-keyring.deb
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends cuda-nvcc-12-0
+          "$CUDA_PATH/bin/nvcc" --version
+
+      - name: Build the server and check the four CUDA modules
+        run: |
+          cargo check --offline --locked
+          cargo build --release --offline --locked
+          ./target/release/ferrous-llm --version
+          ./target/release/ferrous-llm serve --help
+          for kernel in quant_gemv ops attention qwen4; do
+            files=(target/release/build/ferrous-llm-*/out/"$kernel.ptx")
+            grep -Eq '^\.version[[:space:]]+8\.0$' "${files[0]}"
+            grep -Eq '^\.target[[:space:]]+sm_75([,[:space:]]|$)' "${files[0]}"
+          done
+
+      # The standard hosted runner has no NVIDIA GPU. Select host tests explicitly.
+      - name: Check server protocols, routing policy, GGUF, tokenizer and direct disk reads
+        shell: bash
+        run: |
+          cargo test --release --offline --locked -- --test-threads=1 \
+            server:: direct_io_unix:: dspark:: model:: policy:: spec:: \
+            tests::gguf_validation::invalid_gguf tests::test_new_quants_independent_bit_vectors \
+            tests::test_sampler tests::test_spm tests::test_tokenizer tests::test_tiered_lru \
+            tests::packed_q8_lanes tests::grows_only_when_needed \
+            tiered::elastic::tests::elastic_ tiered::elastic::policy_tests::prediction_ \
+            tiered::elastic::policy_tests::reservations_ | tee "$RUNNER_TEMP/test.log"
+          grep -F 'direct_io_unix::tests::concurrent_waves_are_byte_exact ... ok' "$RUNNER_TEMP/test.log"
+          grep -F 'direct_io_unix::tests::truncated_file_is_an_error_and_reader_recovers ... ok' "$RUNNER_TEMP/test.log"
+          grep -F 'server::agent_tests::native_calls_and_reasoning_across_boundaries ... ok' "$RUNNER_TEMP/test.log"
+          grep 'test result:' "$RUNNER_TEMP/test.log" >> "$GITHUB_STEP_SUMMARY"
+          echo 'GPU inference and model quality require a separate NVIDIA run.' >> "$GITHUB_STEP_SUMMARY"

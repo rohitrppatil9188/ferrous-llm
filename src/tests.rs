@@ -22,6 +22,26 @@ fn pseudo_rng(seed: &mut u64) -> f32 {
     u * 2.0 - 1.0
 }
 
+#[test]
+fn packed_q8_lanes_match_scalar_fields_after_reuse() {
+    let mut seed = 17;
+    let mut q = Vec::new();
+    for n in [64, 4, 5, 0, 7, 8, 16, 56, 64] {
+        let x: Vec<_> = (0..32 * n)
+            .map(|i| if i / 32 == 3 { 0. } else { pseudo_rng(&mut seed) })
+            .collect();
+        quantize_f32_to_cpu_q8(&x, &mut q);
+        assert_eq!(q.len(), n);
+        for group in q.chunks_exact(4) {
+            for (i, x) in group.iter().enumerate() {
+                assert_eq!(group[0].lanes[i].to_bits(), x.d.to_bits());
+                assert_eq!(group[1].lanes[i].to_bits(), x.s0.to_bits());
+                assert_eq!(group[2].lanes[i].to_bits(), x.s1.to_bits());
+            }
+        }
+    }
+}
+
 fn make_random_quant_row(ty: GgmlType, k: usize, seed: &mut u64) -> Vec<u8> {
     let rb = ty.row_bytes(k);
     let mut buf = vec![0u8; rb];
@@ -277,6 +297,79 @@ fn test_all_quant_cpu_and_cuda_vs_fp32_ref() {
         let rel = max_err / max_ref;
         eprintln!("  [CUDA-B5 {:5}] rel_err={:.5}", ty.name(), rel);
         assert!(rel < 0.015, "CUDA-B5 mismatch for {}: rel={rel}", ty.name());
+    }
+}
+
+// Exercise the dynamic device-side position used by decode graphs. With
+// zero scores, one nonzero value at the final slot contributes exactly 1/N.
+#[test]
+fn adaptive_attention_preserves_order_and_fused_output() {
+    let ctx = CudaContext::new(0).unwrap();
+    let kernels = GpuKernels::load(&ctx).unwrap();
+    let mut seed = 0xa580decaf1234567;
+    let mut half_data = |n:usize| {
+        let bytes = (0..n).flat_map(|_| f32_to_f16(pseudo_rng(&mut seed)).to_ne_bytes()).collect::<Vec<_>>();
+        GpuBuf::from_bytes(&ctx,&bytes).unwrap()
+    };
+    for (dim,seq,batch,window) in [(64, 7, 1, 0), (64, 4099, 8, 0), (128, 8191, 1, 0), (128, 4101, 7, 1025)] {
+        let mut k=half_data(dim*seq*2);
+        let mut v=half_data(dim*seq*2);
+        let n=dim*batch*8;
+        let query=(0..n).map(|i| ((i as f32)*0.21).sin()).collect::<Vec<_>>();
+        let mut q=GpuBuf::from_f32(&ctx,&query).unwrap();
+        let mut pos=GpuBuf::from_bytes(&ctx,&((seq-batch) as i32).to_ne_bytes()).unwrap();
+        let mut out=GpuBuf::alloc(&ctx,4*n).unwrap();
+        let mut q8=GpuBuf::alloc(&ctx,40*n/32).unwrap();
+        let run=|tiled| {
+            let start=std::time::Instant::now();
+            for _ in 0..6 {
+                kernels.gqa_attention_f16_softcap(&ctx,q.ptr,k.ptr,v.ptr,0,0,out.ptr,q8.ptr,
+                    8,2,dim as i32,0,pos.ptr,window,1.0/(dim as f32).sqrt(),0.,batch as i32,
+                    ctx.compute_stream,tiled).unwrap();
+            }
+            ctx.sync_stream(ctx.compute_stream).unwrap();
+            eprintln!("[attention] dim={dim} seq={seq} batch={batch} tiled={tiled} us={}",start.elapsed().as_micros());
+            let mut bytes=vec![0;4*n+40*n/32];
+            ctx.d2h(&mut bytes[..4*n],out.ptr).unwrap();
+            ctx.d2h(&mut bytes[4*n..],q8.ptr).unwrap();
+            bytes
+        };
+        let baseline=run(false);
+        ctx.memset_zero(out.ptr,out.bytes).unwrap();
+        ctx.memset_zero(q8.ptr,q8.bytes).unwrap();
+        let actual=run(true);
+        assert!(actual==baseline,"different attention result at dim={dim}, seq={seq}, batch={batch}");
+        for buf in [&mut k,&mut v,&mut q,&mut pos,&mut out,&mut q8] {buf.free_with(&ctx);}
+    }
+}
+
+#[test]
+fn test_cuda_long_server_context_last_position() {
+    let cuda = CudaContext::new(0).unwrap();
+    let kernels = GpuKernels::load(&cuda).unwrap();
+    let stream = cuda.compute_stream;
+    const HD: usize = 64;
+    let zeros = GpuBuf::from_f32(&cuda, &[0.; HD]).unwrap();
+    let values = GpuBuf::from_f32(&cuda, &[8192.; HD]).unwrap();
+    let out = GpuBuf::alloc(&cuda, HD * 4).unwrap();
+    for length in [64000i32, 65536] {
+        let size = length as usize * HD * 2;
+        let k = GpuBuf::alloc(&cuda, size).unwrap();
+        let v = GpuBuf::alloc(&cuda, size).unwrap();
+        cuda.memset_zero(k.ptr, size).unwrap();
+        cuda.memset_zero(v.ptr, size).unwrap();
+        let pos = GpuBuf::from_bytes(&cuda, &(length - 1).to_ne_bytes()).unwrap();
+        kernels.kv_update_f16(&cuda, zeros.ptr, values.ptr, k.ptr, v.ptr,
+            1, HD as i32, 0, pos.ptr, length, 1, stream).unwrap();
+        kernels.gqa_attention_f16(&cuda, zeros.ptr, k.ptr, v.ptr, 0, 0, out.ptr,
+            0, 1, 1, HD as i32, 0, pos.ptr, 0, 0.125, 1, stream).unwrap();
+        cuda.sync_stream(stream).unwrap();
+        let mut data = [0u8; HD * 4];
+        cuda.d2h(&mut data, out.ptr).unwrap();
+        for bytes in data.chunks_exact(4) {
+            let x = f32::from_ne_bytes(bytes.try_into().unwrap());
+            assert!((x - 8192. / length as f32).abs() < 1e-6, "{length} -> {x}");
+        }
     }
 }
 
@@ -1782,8 +1875,9 @@ fn test_strict_exact_q8_1_cpu_vs_gpu_parity() {
                 x_q8_deq[bi][b * 32 + j] = d * (q as f32);
                 if j < 16 { sum0 += q as i32; } else { sum1 += q as i32; }
             }
-            cpu_q8[bi].push(CpuQ8Block { qs, d, s, s0: d * sum0 as f32, s1: d * sum1 as f32 });
+            cpu_q8[bi].push(CpuQ8Block { qs, d, s, s0: d * sum0 as f32, s1: d * sum1 as f32, lanes: [0.; 4] });
         }
+        crate::quant::pack_q8_lanes(&mut cpu_q8[bi]);
     }
 
     let d_y = GpuBuf::alloc(&cuda, batch * n * 4).unwrap();
@@ -2293,7 +2387,7 @@ fn test_gemma2_gemma3_and_phi4_cuda_primitives() {
         let softcap = 50.0f32;
         kernels.gqa_attention_f16_softcap(
             &cuda, d_q.ptr, d_kc.ptr, d_vc.ptr, 0, 0, d_out.ptr, 0,
-            h as i32, hkv as i32, hd as i32, (seq - 1) as i32, 0, 0, scale, softcap, 1, stream,
+            h as i32, hkv as i32, hd as i32, (seq - 1) as i32, 0, 0, scale, softcap, 1, stream, false,
         ).unwrap();
         cuda.sync_stream(stream).unwrap();
         let mut got = vec![0.0f32; h * hd];
@@ -2646,12 +2740,17 @@ fn test_deepseek2_mla_absorbed_vs_unabsorbed_and_routing() {
     assert!(max_diff < 2e-3, "Absorbed vs Unabsorbed MLA divergence: {max_diff}");
 }
 
-#[test]
-fn test_corrupted_truncated_unsupported_and_mmproj_gguf_rejection() {
-    let dir = std::env::temp_dir();
-    let pid = std::process::id();
+mod gguf_validation {
+    use super::*;
 
-    let write_gguf_header = |path: &std::path::Path, version: u32, n_tensors: u64, kvs: &[(&str, &str)], tensor: Option<(&str, &[u64], u32, u64)>, extra_bytes: usize| {
+    fn write_gguf_header(
+        path: &std::path::Path,
+        version: u32,
+        n_tensors: u64,
+        kvs: &[(&str, &str)],
+        tensor: Option<(&str, &[u64], u32, u64)>,
+        extra_bytes: usize,
+    ) {
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
         buf.extend_from_slice(&version.to_le_bytes());
@@ -2674,136 +2773,300 @@ fn test_corrupted_truncated_unsupported_and_mmproj_gguf_rejection() {
             buf.extend_from_slice(&tid.to_le_bytes());
             buf.extend_from_slice(&rel_off.to_le_bytes());
         }
-        while buf.len() % 32 != 0 { buf.push(0); }
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
         buf.resize(buf.len() + extra_bytes, 0);
         std::fs::write(path, &buf).unwrap();
-    };
-
-    // 1. Bad magic
-    let p1 = dir.join(format!("ferrous_bad_magic_{pid}.gguf"));
-    std::fs::write(&p1, b"NOPE1234567890123456").unwrap();
-    let e1 = crate::gguf::GgufFile::open(&p1).err().expect("bad magic must fail");
-    assert!(e1.contains("Invalid GGUF magic"), "unexpected err: {e1}");
-    let _ = std::fs::remove_file(&p1);
-
-    // 2. Truncated tensor payload (header claims 1024 F32 = 4096 bytes, file only has 64 bytes!)
-    let p2 = dir.join(format!("ferrous_trunc_{pid}.gguf"));
-    write_gguf_header(&p2, 3, 1, &[("general.architecture", "llama")], Some(("blk.0.attn_norm.weight", &[1024], 0, 0)), 64);
-    let e2 = crate::gguf::GgufFile::open(&p2).err().expect("truncated tensor must fail");
-    assert!(e2.contains("Truncated") || e2.contains("past EOF"), "unexpected err: {e2}");
-    let _ = std::fs::remove_file(&p2);
-
-    // 3. Unknown GGML type ID 999
-    let p3 = dir.join(format!("ferrous_bad_ty_{pid}.gguf"));
-    write_gguf_header(&p3, 3, 1, &[("general.architecture", "llama")], Some(("w", &[64], 999, 0)), 256);
-    let e3 = crate::gguf::GgufFile::open(&p3).err().expect("unknown type must fail");
-    assert!(e3.contains("Unsupported GGML type"), "unexpected err: {e3}");
-    let _ = std::fs::remove_file(&p3);
-
-    // 4. Unsupported architecture fails cleanly via real LlmModel::load (never silently falls back to Llama!)
-    let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
-    let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
-    let p4 = dir.join(format!("ferrous_unsup_arch_{pid}.gguf"));
-    write_gguf_header(&p4, 3, 0, &[("general.architecture", "totally_unknown_arch_xyz")], None, 0);
-    let e4 = crate::model::LlmModel::load(p4.to_str().unwrap(), Arc::clone(&cuda), Arc::clone(&kernels), &crate::model::LoadOptions::default())
-        .err().expect("unknown arch must fail");
-    assert!(e4.contains("Unsupported GGUF architecture"), "unexpected err: {e4}");
-    let _ = std::fs::remove_file(&p4);
-
-    // 5. Vision projector (mmproj / clip) fails cleanly with helpful message!
-    let p5 = dir.join(format!("ferrous_mmproj_{pid}.gguf"));
-    write_gguf_header(&p5, 3, 0, &[("general.architecture", "clip"), ("general.type", "mmproj")], None, 0);
-    let e5 = crate::model::LlmModel::load(p5.to_str().unwrap(), Arc::clone(&cuda), Arc::clone(&kernels), &crate::model::LoadOptions::default())
-        .err().expect("mmproj must fail");
-    assert!(e5.contains("vision/multimodal projector") || e5.contains("mmproj"), "unexpected err: {e5}");
-    let _ = std::fs::remove_file(&p5);
-
-    // 6. Missing general.architecture must NOT default to "llama"
-    let p6 = dir.join(format!("ferrous_no_arch_{pid}.gguf"));
-    write_gguf_header(&p6, 3, 0, &[], None, 0);
-    let g6 = crate::gguf::GgufFile::open(&p6).unwrap();
-    assert_eq!(g6.arch(), "unknown");
-    let e6 = crate::model::LlmModel::load(p6.to_str().unwrap(), Arc::clone(&cuda), Arc::clone(&kernels), &crate::model::LoadOptions::default())
-        .err().expect("missing arch must fail");
-    assert!(e6.contains("Unsupported GGUF architecture"), "unexpected err: {e6}");
-    let _ = std::fs::remove_file(&p6);
-
-    // 7. Adversarial integer overflow (u64::MAX string length) & OOM array count in GgufFile::open
-    let p7 = dir.join(format!("ferrous_overflow_{pid}.gguf"));
-    {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"GGUF");
-        buf.extend_from_slice(&3u32.to_le_bytes());
-        buf.extend_from_slice(&0u64.to_le_bytes());
-        buf.extend_from_slice(&1u64.to_le_bytes()); // 1 kv
-        buf.extend_from_slice(&u64::MAX.to_le_bytes()); // string len = u64::MAX!
-        std::fs::write(&p7, &buf).unwrap();
-        assert!(crate::gguf::GgufFile::open(&p7).is_err(), "u64::MAX string len must error cleanly");
-        let _ = std::fs::remove_file(&p7);
-    }
-    let p8 = dir.join(format!("ferrous_oom_arr_{pid}.gguf"));
-    {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"GGUF");
-        buf.extend_from_slice(&3u32.to_le_bytes());
-        buf.extend_from_slice(&0u64.to_le_bytes());
-        buf.extend_from_slice(&1u64.to_le_bytes());
-        buf.extend_from_slice(&3u64.to_le_bytes());
-        buf.extend_from_slice(b"foo");
-        buf.extend_from_slice(&9u32.to_le_bytes()); // array
-        buf.extend_from_slice(&4u32.to_le_bytes()); // u32 elems
-        buf.extend_from_slice(&(1u64 << 50).to_le_bytes()); // absurd element count -> must NOT OOM!
-        std::fs::write(&p8, &buf).unwrap();
-        let e8 = crate::gguf::GgufFile::open(&p8).err().expect("huge array count must fail cleanly");
-        assert!(e8.contains("Truncated") || e8.contains("overflow"), "unexpected err: {e8}");
-        let _ = std::fs::remove_file(&p8);
     }
 
-    // 8. GgufSplitMeta::open hardening: alignment=0 (no div-by-zero!), ne0 % block_size != 0, huge tensor_count
-    let p9 = dir.join(format!("ferrous_split_align0_{pid}.gguf"));
-    {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"GGUF");
-        buf.extend_from_slice(&3u32.to_le_bytes());
-        buf.extend_from_slice(&0u64.to_le_bytes());
-        buf.extend_from_slice(&1u64.to_le_bytes());
-        let k = b"general.alignment";
-        buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
-        buf.extend_from_slice(k);
-        buf.extend_from_slice(&4u32.to_le_bytes()); // u32
-        buf.extend_from_slice(&0u32.to_le_bytes()); // alignment = 0!
-        std::fs::write(&p9, &buf).unwrap();
-        let e9 = crate::gguf::GgufSplitMeta::open(&p9).err().expect("alignment=0 split must fail");
-        assert!(e9.contains("general.alignment"), "unexpected err: {e9}");
-        let _ = std::fs::remove_file(&p9);
+    #[test]
+    fn invalid_gguf_headers() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        // 1. Bad magic
+        let p1 = dir.join(format!("ferrous_bad_magic_{pid}.gguf"));
+        std::fs::write(&p1, b"NOPE1234567890123456").unwrap();
+        let e1 = crate::gguf::GgufFile::open(&p1)
+            .err()
+            .expect("bad magic must fail");
+        assert!(e1.contains("Invalid GGUF magic"), "unexpected err: {e1}");
+        let _ = std::fs::remove_file(&p1);
+
+        // 2. Truncated tensor payload (header claims 1024 F32 = 4096 bytes, file only has 64 bytes!)
+        let p2 = dir.join(format!("ferrous_trunc_{pid}.gguf"));
+        write_gguf_header(
+            &p2,
+            3,
+            1,
+            &[("general.architecture", "llama")],
+            Some(("blk.0.attn_norm.weight", &[1024], 0, 0)),
+            64,
+        );
+        let e2 = crate::gguf::GgufFile::open(&p2)
+            .err()
+            .expect("truncated tensor must fail");
+        assert!(
+            e2.contains("Truncated") || e2.contains("past EOF"),
+            "unexpected err: {e2}"
+        );
+        let _ = std::fs::remove_file(&p2);
+
+        // 3. Unknown GGML type ID 999
+        let p3 = dir.join(format!("ferrous_bad_ty_{pid}.gguf"));
+        write_gguf_header(
+            &p3,
+            3,
+            1,
+            &[("general.architecture", "llama")],
+            Some(("w", &[64], 999, 0)),
+            256,
+        );
+        let e3 = crate::gguf::GgufFile::open(&p3)
+            .err()
+            .expect("unknown type must fail");
+        assert!(e3.contains("Unsupported GGML type"), "unexpected err: {e3}");
+        let _ = std::fs::remove_file(&p3);
     }
-    let p10 = dir.join(format!("ferrous_split_bad_ne0_{pid}.gguf"));
-    write_gguf_header(&p10, 3, 1, &[], Some(("w", &[30], 2, 0)), 1024); // Q4_0 block_size=32, ne0=30!
-    let e10 = crate::gguf::GgufSplitMeta::open(&p10).err().expect("ne0 % bs != 0 split must fail");
-    assert!(e10.contains("not divisible"), "unexpected err: {e10}");
-    let _ = std::fs::remove_file(&p10);
 
-    // 9. CUDA launch bounds guards (reject shared-memory/register overflows & zero-grid launches cleanly!)
-    assert!(kernels.quantize_q8_1(&cuda, 0, 0, 16, 1, cuda.compute_stream).is_err());
-    assert!(kernels.gqa_attention_f16(&cuda, 0, 0, 0, 0, 0, 0, 0, 1, 1, 320, 0, 0, 0, 1.0, 1, cuda.compute_stream).is_err());
-    assert!(kernels.mla_attention_f16(&cuda, 0, 0, 0, 0, 1, 1, 700, 128, 700, 128, 0, 1, 1.0, false, cuda.compute_stream).is_err());
+    #[test]
+    fn unsupported_architecture_and_mmproj() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        // 4. Unsupported architecture fails cleanly via real LlmModel::load (never silently falls back to Llama!)
+        let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
+        let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
+        let p4 = dir.join(format!("ferrous_unsup_arch_{pid}.gguf"));
+        write_gguf_header(
+            &p4,
+            3,
+            0,
+            &[("general.architecture", "totally_unknown_arch_xyz")],
+            None,
+            0,
+        );
+        let e4 = crate::model::LlmModel::load(
+            p4.to_str().unwrap(),
+            Arc::clone(&cuda),
+            Arc::clone(&kernels),
+            &crate::model::LoadOptions::default(),
+        )
+        .err()
+        .expect("unknown arch must fail");
+        assert!(
+            e4.contains("Unsupported GGUF architecture"),
+            "unexpected err: {e4}"
+        );
+        let _ = std::fs::remove_file(&p4);
 
-    // 10. RamExpertCache::try_alloc_slot_lfu returns None when all slots are protected (never clobbers slot 0!)
-    {
-        let mut rc = crate::tiered::RamExpertCache::new(64 * 1024, 4096, 4096, 4096, 8).unwrap();
-        let cap = rc.capacity_slots();
-        assert!(cap > 0);
-        let mut prot = Vec::new();
-        for i in 0..cap {
-            let s = rc.try_alloc_slot_lfu(crate::tiered::ExpertKey { layer: 0, expert: i as u16 }, &prot, &[], 0)
-                .expect("should allocate empty slot");
-            prot.push(s);
+        // 5. Vision projector (mmproj / clip) fails cleanly with helpful message!
+        let p5 = dir.join(format!("ferrous_mmproj_{pid}.gguf"));
+        write_gguf_header(
+            &p5,
+            3,
+            0,
+            &[("general.architecture", "clip"), ("general.type", "mmproj")],
+            None,
+            0,
+        );
+        let e5 = crate::model::LlmModel::load(
+            p5.to_str().unwrap(),
+            Arc::clone(&cuda),
+            Arc::clone(&kernels),
+            &crate::model::LoadOptions::default(),
+        )
+        .err()
+        .expect("mmproj must fail");
+        assert!(
+            e5.contains("vision/multimodal projector") || e5.contains("mmproj"),
+            "unexpected err: {e5}"
+        );
+        let _ = std::fs::remove_file(&p5);
+
+        // 6. Missing general.architecture must NOT default to "llama"
+        let p6 = dir.join(format!("ferrous_no_arch_{pid}.gguf"));
+        write_gguf_header(&p6, 3, 0, &[], None, 0);
+        let g6 = crate::gguf::GgufFile::open(&p6).unwrap();
+        assert_eq!(g6.arch(), "unknown");
+        let e6 = crate::model::LlmModel::load(
+            p6.to_str().unwrap(),
+            Arc::clone(&cuda),
+            Arc::clone(&kernels),
+            &crate::model::LoadOptions::default(),
+        )
+        .err()
+        .expect("missing arch must fail");
+        assert!(
+            e6.contains("Unsupported GGUF architecture"),
+            "unexpected err: {e6}"
+        );
+        let _ = std::fs::remove_file(&p6);
+    }
+
+    #[test]
+    fn invalid_gguf_lengths_and_splits() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        // 7. Adversarial integer overflow (u64::MAX string length) & OOM array count in GgufFile::open
+        let p7 = dir.join(format!("ferrous_overflow_{pid}.gguf"));
+        {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes()); // 1 kv
+            buf.extend_from_slice(&u64::MAX.to_le_bytes()); // string len = u64::MAX!
+            std::fs::write(&p7, &buf).unwrap();
+            assert!(
+                crate::gguf::GgufFile::open(&p7).is_err(),
+                "u64::MAX string len must error cleanly"
+            );
+            let _ = std::fs::remove_file(&p7);
         }
-        let exhausted = rc.try_alloc_slot_lfu(crate::tiered::ExpertKey { layer: 0, expert: 99 }, &prot, &[], 0);
-        assert!(exhausted.is_none(), "must return None instead of silently clobbering protected slot 0");
+        let p8 = dir.join(format!("ferrous_oom_arr_{pid}.gguf"));
+        {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            buf.extend_from_slice(&3u64.to_le_bytes());
+            buf.extend_from_slice(b"foo");
+            buf.extend_from_slice(&9u32.to_le_bytes()); // array
+            buf.extend_from_slice(&4u32.to_le_bytes()); // u32 elems
+            buf.extend_from_slice(&(1u64 << 50).to_le_bytes()); // absurd element count -> must NOT OOM!
+            std::fs::write(&p8, &buf).unwrap();
+            let e8 = crate::gguf::GgufFile::open(&p8)
+                .err()
+                .expect("huge array count must fail cleanly");
+            assert!(
+                e8.contains("Truncated") || e8.contains("overflow"),
+                "unexpected err: {e8}"
+            );
+            let _ = std::fs::remove_file(&p8);
+        }
+
+        // 8. GgufSplitMeta::open hardening: alignment=0 (no div-by-zero!), ne0 % block_size != 0, huge tensor_count
+        let p9 = dir.join(format!("ferrous_split_align0_{pid}.gguf"));
+        {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            let k = b"general.alignment";
+            buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            buf.extend_from_slice(k);
+            buf.extend_from_slice(&4u32.to_le_bytes()); // u32
+            buf.extend_from_slice(&0u32.to_le_bytes()); // alignment = 0!
+            std::fs::write(&p9, &buf).unwrap();
+            let e9 = crate::gguf::GgufSplitMeta::open(&p9)
+                .err()
+                .expect("alignment=0 split must fail");
+            assert!(e9.contains("general.alignment"), "unexpected err: {e9}");
+            let _ = std::fs::remove_file(&p9);
+        }
+        let p10 = dir.join(format!("ferrous_split_bad_ne0_{pid}.gguf"));
+        write_gguf_header(&p10, 3, 1, &[], Some(("w", &[30], 2, 0)), 1024); // Q4_0 block_size=32, ne0=30!
+        let e10 = crate::gguf::GgufSplitMeta::open(&p10)
+            .err()
+            .expect("ne0 % bs != 0 split must fail");
+        assert!(e10.contains("not divisible"), "unexpected err: {e10}");
+        let _ = std::fs::remove_file(&p10);
     }
 
-    eprintln!("  [Corrupted/Truncated/Overflow/Split/Guard/mmproj Hardening] 10/10 PASS");
+    #[test]
+    fn cuda_launch_guards_and_cache_slots() {
+        let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
+        let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
+        // 9. CUDA launch bounds guards (reject shared-memory/register overflows & zero-grid launches cleanly!)
+        assert!(
+            kernels
+                .quantize_q8_1(&cuda, 0, 0, 16, 1, cuda.compute_stream)
+                .is_err()
+        );
+        assert!(
+            kernels
+                .gqa_attention_f16(
+                    &cuda,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    1,
+                    320,
+                    0,
+                    0,
+                    0,
+                    1.0,
+                    1,
+                    cuda.compute_stream
+                )
+                .is_err()
+        );
+        assert!(
+            kernels
+                .mla_attention_f16(
+                    &cuda,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    1,
+                    700,
+                    128,
+                    700,
+                    128,
+                    0,
+                    1,
+                    1.0,
+                    false,
+                    cuda.compute_stream
+                )
+                .is_err()
+        );
+
+        // 10. RamExpertCache::try_alloc_slot_lfu returns None when all slots are protected (never clobbers slot 0!)
+        {
+            let mut rc =
+                crate::tiered::RamExpertCache::new(64 * 1024, 4096, 4096, 4096, 8).unwrap();
+            let cap = rc.capacity_slots();
+            assert!(cap > 0);
+            let mut prot = Vec::new();
+            for i in 0..cap {
+                let s = rc
+                    .try_alloc_slot_lfu(
+                        crate::tiered::ExpertKey {
+                            layer: 0,
+                            expert: i as u16,
+                        },
+                        &prot,
+                        &[],
+                        0,
+                    )
+                    .expect("should allocate empty slot");
+                prot.push(s);
+            }
+            let exhausted = rc.try_alloc_slot_lfu(
+                crate::tiered::ExpertKey {
+                    layer: 0,
+                    expert: 99,
+                },
+                &prot,
+                &[],
+                0,
+            );
+            assert!(
+                exhausted.is_none(),
+                "must return None instead of silently clobbering protected slot 0"
+            );
+        }
+    }
 }
 
 #[test]

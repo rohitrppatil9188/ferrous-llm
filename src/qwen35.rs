@@ -560,6 +560,16 @@ impl Qwen35Model {
         })
     }
 
+    pub(crate) fn cache_window(&mut self) -> crate::elastic::Window<'_> {
+        crate::elastic::Window {
+            device: self.attn_k_caches.iter_mut().chain(&mut self.attn_v_caches).collect(),
+            host: Vec::new(),
+            pool: None,
+            capacity: &mut self.max_seq,
+            pos: self.kv_pos,
+        }
+    }
+
     pub fn reset_cache(&mut self) -> Result<(), String> {
         self.kv_pos = 0;
         for st in &self.gdn_states {
@@ -1082,6 +1092,7 @@ impl Qwen35Model {
         let t_dec = Instant::now();
         for step in 1..max_tokens {
             if self.kv_pos + 1 >= self.max_seq {
+                eprintln!("[context] Reply reached the configured context limit.");
                 break;
             }
             let t_tok = Instant::now();

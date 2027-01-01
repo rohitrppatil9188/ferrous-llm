@@ -112,6 +112,8 @@ pub use os_mem::{get_process_ram_bytes, get_system_ram_bytes};
 pub struct RunStats {
     pub prompt_tokens: usize,
     pub prompt_time_s: f64,
+    // CPU expert work can overlap GPU work and reads. Included in prompt time.
+    pub prompt_cpu_experts_s: f64,
     pub decode_tokens: usize,
     pub decode_time_s: f64,
     pub first5_tokens: usize,

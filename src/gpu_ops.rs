@@ -155,6 +155,7 @@ pub struct GpuKernels {
 
     pub fn_kv_update_f16: CuFunction,
     pub fn_gqa_attn_f16: CuFunction,
+    pub fn_gqa_attn_tiled: CuFunction,
     pub fn_mla_extract_kv_cmpr: CuFunction,
     pub fn_mla_split_q_rope: CuFunction,
     pub fn_mla_k_cache_absorbed: CuFunction,
@@ -300,6 +301,7 @@ impl GpuKernels {
 
             fn_kv_update_f16: ctx.get_fn(mod_attn, "kv_cache_update_f16")?,
             fn_gqa_attn_f16: ctx.get_fn(mod_attn, "gqa_attention_f16")?,
+            fn_gqa_attn_tiled: ctx.get_fn(mod_attn, "gqa_attention_f16_tiled")?,
             fn_mla_extract_kv_cmpr: ctx.get_fn(mod_attn, "mla_extract_kv_cmpr_f32")?,
             fn_mla_split_q_rope: ctx.get_fn(mod_attn, "mla_split_q_and_rope_f32")?,
             fn_mla_k_cache_absorbed: ctx.get_fn(mod_attn, "mla_k_pe_rope_and_cache_absorbed_f16")?,
@@ -1507,7 +1509,7 @@ impl GpuKernels {
     ) -> Result<(), String> {
         self.gqa_attention_f16_softcap(
             ctx, q, k_cache, v_cache, sinks, out_gate, out, out_q8,
-            n_q_heads, n_kv_heads, head_dim, start_pos, d_pos_ptr, window_size, scale, 0.0, batch, stream,
+            n_q_heads, n_kv_heads, head_dim, start_pos, d_pos_ptr, window_size, scale, 0.0, batch, stream, false,
         )
     }
 
@@ -1532,6 +1534,7 @@ impl GpuKernels {
         softcap: f32,
         batch: i32,
         stream: CuStream,
+        tiled: bool,
     ) -> Result<(), String> {
         if head_dim <= 0 || head_dim > 256 || n_q_heads <= 0 || n_kv_heads <= 0 || batch <= 0 {
             return Err(format!(
@@ -1574,7 +1577,7 @@ impl GpuKernels {
             &mut p_cap as *mut _ as *mut c_void,
         ];
         ctx.launch(
-            self.fn_gqa_attn_f16,
+            if tiled { self.fn_gqa_attn_tiled } else { self.fn_gqa_attn_f16 },
             (n_q_heads as u32, batch as u32, 1),
             (128, 1, 1),
             0,

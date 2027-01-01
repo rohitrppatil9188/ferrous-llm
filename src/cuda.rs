@@ -195,6 +195,9 @@ pub struct CudaContext {
     pub compute_stream: CuStream,
     pub copy_stream: CuStream,
     pub allocated_vram: AtomicUsize,
+    // Optional ceiling for the single-owner server, including mandatory model
+    // buffers that are not subject to the expert-cache placement planner.
+    allocation_limit: AtomicUsize,
     pub peak_vram: AtomicUsize,
 }
 
@@ -245,6 +248,7 @@ impl CudaContext {
                 compute_stream,
                 copy_stream,
                 allocated_vram: AtomicUsize::new(0),
+                allocation_limit: AtomicUsize::new(usize::MAX),
                 peak_vram: AtomicUsize::new(0),
             })
         }
@@ -271,8 +275,18 @@ impl CudaContext {
         self.peak_vram.load(Ordering::Relaxed)
     }
 
+    pub fn limit_allocations(&self, bytes: usize) {
+        self.allocation_limit.store(bytes, Ordering::Relaxed);
+    }
+
     pub fn alloc(&self, bytes: usize) -> Result<CuDevicePtr, String> {
         let alloc_bytes = bytes.max(16);
+        let limit = self.allocation_limit.load(Ordering::Relaxed);
+        if limit != usize::MAX && (alloc_bytes > limit.saturating_sub(self.allocated_bytes())
+            || alloc_bytes > self.mem_info()?.0.saturating_sub(256 * 1024 * 1024))
+        {
+            return Err("Server VRAM budget exhausted. Reduce context size or free GPU memory.".into());
+        }
         let mut ptr: CuDevicePtr = 0;
         unsafe {
             cu_check((self.api.cuMemAlloc_v2)(&mut ptr, alloc_bytes), "cuMemAlloc")?;
@@ -307,10 +321,13 @@ impl CudaContext {
         // CU_MEMHOSTALLOC_PORTABLE (0x01) | CU_MEMHOSTALLOC_DEVICEMAP (0x02) = 0x03
         unsafe {
             cu_check((self.api.cuMemHostAlloc)(&mut p, bytes.max(64), 0x03), "cuMemHostAlloc")?;
-            cu_check(
+            if let Err(e) = cu_check(
                 (self.api.cuMemHostGetDevicePointer_v2)(&mut dev, p, 0),
                 "cuMemHostGetDevicePointer",
-            )?;
+            ) {
+                let _ = (self.api.cuMemFreeHost)(p);
+                return Err(e);
+            }
             ptr::write_bytes(p as *mut u8, 0, bytes.max(64));
         }
         Ok((p as *mut u8, dev))
