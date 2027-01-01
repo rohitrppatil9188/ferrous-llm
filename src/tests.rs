@@ -125,6 +125,15 @@ fn test_avx_vnni_rows_vs_fp32() {
 
     // Bypass AVX-512 even on machines with both extensions. Exercise the
     // AVX-VNNI path when available and the ordinary fallback elsewhere.
+    #[cfg(target_arch = "x86_64")]
+    let avx_vnni = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("avxvnni");
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx_vnni = false;
+    // Written to the stream directly so a passing run still shows which path it covered.
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        format!("test_avx_vnni_rows_vs_fp32: AVX-VNNI detected: {avx_vnni}\n").as_bytes(),
+    );
     let mut seed = 0x8BAD_F00D_u64;
     for (ty, k) in [(GgmlType::Q8_0, 160), (GgmlType::Q6K, 512)] {
         let mut row = make_random_quant_row(ty, k, &mut seed);
@@ -143,7 +152,8 @@ fn test_avx_vnni_rows_vs_fp32() {
             let block = &q[i / 32];
             *value = block.qs[i % 32] as f32 * block.d;
         }
-        let expected: f32 = w.iter().zip(&x).map(|(a, b)| a * b).sum();
+        // Summed in f64: an f32 reference can drift past the tolerance by itself.
+        let expected = w.iter().zip(&x).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>() as f32;
         let mut out = [0.0; 2];
         let zeros = vec![0.0; k];
         let zero_q = vec![CpuQ8Block::default(); k / 32];
