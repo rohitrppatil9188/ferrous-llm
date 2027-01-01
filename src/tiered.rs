@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+mod elastic;
 #[cfg(windows)]
 use std::ffi::OsStr;
 #[cfg(windows)]
@@ -497,6 +498,9 @@ struct RamSlot {
 }
 
 pub struct RamExpertCache {
+    pages: Vec<*mut u8>,
+    max_slots: usize,
+    prediction: *mut u8,
     slab_mem: *mut u8, // VirtualAlloc'd 64KB-aligned contiguous arena
     slab_bytes: usize, // bytes per expert slot (4096B aligned)
     total_bytes: usize,
@@ -526,6 +530,13 @@ impl RamExpertCache {
         down_bytes: usize,
         total_experts_in_model: usize,
     ) -> Result<Self, String> {
+        Self::with_policy(max_ram_bytes, gate_bytes, up_bytes, down_bytes, total_experts_in_model, false)
+    }
+
+    pub fn with_policy(
+        max_ram_bytes: usize, gate_bytes: usize, up_bytes: usize, down_bytes: usize,
+        total_experts_in_model: usize, elastic: bool,
+    ) -> Result<Self, String> {
         // Mathematically tight worst-case 4K sector alignment for any unaligned file_offset:
         // max_{h in 0..4095} ceil((h + b) / 4096) * 4096 = floor((b + 8190) / 4096) * 4096
         let align_mat = |b: usize| {
@@ -541,10 +552,13 @@ impl RamExpertCache {
         let slab_bytes = gate_stride + up_stride + down_stride;
         // Reserve at least 16 slots (enough for 1 MoE layer's top-K + batch overhead).
         // If Windows commit-charge limit rejects a large contiguous VirtualAlloc, step down gracefully!
+        if elastic && max_ram_bytes / slab_bytes.max(1) < 16 {
+            return Err("RAM budget cannot hold the minimum expert working set".into());
+        }
         let max_by_budget = (max_ram_bytes / slab_bytes.max(1)).max(16);
         let mut num_slots = max_by_budget.min(total_experts_in_model.max(16));
         let mut total_bytes = num_slots * slab_bytes;
-        let slab_mem = loop {
+        let slab_mem = if elastic { ptr::null_mut() } else { loop {
             let mem = page_alloc(total_bytes);
             if !mem.is_null() || num_slots <= 16 {
                 break mem;
@@ -552,8 +566,8 @@ impl RamExpertCache {
             let step = (num_slots / 8).max(16);
             num_slots = num_slots.saturating_sub(step).max(16);
             total_bytes = num_slots * slab_bytes;
-        };
-        if slab_mem.is_null() {
+        }};
+        if !elastic && slab_mem.is_null() {
             return Err(format!(
                 "RamExpertCache allocation failed for {:.1} MiB",
                 total_bytes as f64 / (1024.0 * 1024.0)
@@ -565,7 +579,10 @@ impl RamExpertCache {
             slots.push(RamSlot { key: None, last_used: 0, head_skips: [0; 3] });
         }
 
-        Ok(Self {
+        let mut cache = Self {
+            pages: Vec::new(),
+            max_slots: total_experts_in_model.max(16),
+            prediction: ptr::null_mut(),
             slab_mem,
             slab_bytes,
             total_bytes,
@@ -582,7 +599,15 @@ impl RamExpertCache {
             gate_stride,
             up_stride,
             down_stride,
-        })
+        };
+        if elastic {
+            cache.num_slots = 0;
+            cache.slots.clear();
+            cache.total_bytes = 0;
+            cache.resize(num_slots)?;
+            if cache.num_slots < 16 { return Err("Unable to allocate minimum RAM cache".into()); }
+        }
+        Ok(cache)
     }
 
     pub fn capacity_slots(&self) -> usize {
@@ -802,7 +827,7 @@ impl RamExpertCache {
             self.reserved_slot = None;
         }
         unsafe {
-            let base = self.slab_mem.add(slot * self.slab_bytes);
+            let base = self.slot_base(slot);
             ptr::copy_nonoverlapping(g.as_ptr(), base, g.len());
             ptr::copy_nonoverlapping(u.as_ptr(), base.add(self.gate_stride), u.len());
             ptr::copy_nonoverlapping(d.as_ptr(), base.add(self.gate_stride + self.up_stride), d.len());
@@ -833,7 +858,7 @@ impl RamExpertCache {
             }
         }
         unsafe {
-            let base = self.slab_mem.add(slot * self.slab_bytes);
+            let base = self.slot_base(slot);
             ptr::copy_nonoverlapping(g.as_ptr(), base, g.len());
             ptr::copy_nonoverlapping(u.as_ptr(), base.add(self.gate_stride), u.len());
             ptr::copy_nonoverlapping(d.as_ptr(), base.add(self.gate_stride + self.up_stride), d.len());
@@ -856,7 +881,7 @@ impl RamExpertCache {
     pub fn slot_slices_sized(&self, slot: usize, g_len: usize, u_len: usize, d_len: usize) -> (&[u8], &[u8], &[u8]) {
         let skips = self.slots[slot].head_skips;
         unsafe {
-            let base = self.slab_mem.add(slot * self.slab_bytes);
+            let base = self.slot_base(slot);
             let g = std::slice::from_raw_parts(base.add(skips[0] as usize), g_len);
             let u = std::slice::from_raw_parts(base.add(self.gate_stride + skips[1] as usize), u_len);
             let d = std::slice::from_raw_parts(base.add(self.gate_stride + self.up_stride + skips[2] as usize), d_len);
@@ -868,7 +893,7 @@ impl RamExpertCache {
     #[inline]
     pub fn slot_direct_raw_ptrs(&self, slot: usize) -> (*mut u8, usize, *mut u8, usize, *mut u8, usize) {
         unsafe {
-            let base = self.slab_mem.add(slot * self.slab_bytes);
+            let base = self.slot_base(slot);
             (
                 base,
                 self.gate_stride,
@@ -889,7 +914,7 @@ impl RamExpertCache {
     pub fn slot_mut_slices_sized(&mut self, slot: usize, g_len: usize, u_len: usize, d_len: usize) -> (&mut [u8], &mut [u8], &mut [u8]) {
         self.slots[slot].head_skips = [0; 3];
         unsafe {
-            let base = self.slab_mem.add(slot * self.slab_bytes);
+            let base = self.slot_base(slot);
             let g = std::slice::from_raw_parts_mut(base, g_len);
             let u = std::slice::from_raw_parts_mut(base.add(self.gate_stride), u_len);
             let d = std::slice::from_raw_parts_mut(base.add(self.gate_stride + self.up_stride), d_len);
@@ -908,7 +933,7 @@ impl RamExpertCache {
         d_len: usize,
     ) -> (&'a mut [u8], &'a mut [u8], &'a mut [u8]) {
         unsafe {
-            let base = self.slab_mem.add(slot * self.slab_bytes);
+            let base = self.slot_base(slot);
             let g = std::slice::from_raw_parts_mut(base, g_len);
             let u = std::slice::from_raw_parts_mut(base.add(self.gate_stride), u_len);
             let d = std::slice::from_raw_parts_mut(base.add(self.gate_stride + self.up_stride), d_len);
@@ -919,6 +944,8 @@ impl RamExpertCache {
 
 impl Drop for RamExpertCache {
     fn drop(&mut self) {
+        if !self.prediction.is_null() { unsafe { page_free(self.prediction,self.slab_bytes); } }
+        for page in self.pages.drain(..) { unsafe { page_free(page, self.slab_bytes); } }
         if !self.slab_mem.is_null() {
             unsafe {
                 page_free(self.slab_mem, self.total_bytes);
@@ -945,6 +972,10 @@ struct VramSlot {
 }
 
 pub struct VramExpertCache {
+    pub fixed_placement: bool,
+    chunks: Vec<(CuDevicePtr, usize)>,
+    addresses: Vec<CuDevicePtr>,
+    max_slots: usize,
     pub pool_base: CuDevicePtr,
     pub pool_bytes: usize,
     pub slot_bytes: usize,
@@ -976,12 +1007,21 @@ impl VramExpertCache {
         n_layers: usize,
         n_experts: usize,
     ) -> Result<Self, String> {
+        Self::with_policy(ctx, budget_vram_bytes, gate_bytes, up_bytes, down_bytes, n_layers, n_experts, false)
+    }
+
+    pub fn with_policy(
+        ctx: &CudaContext, budget_vram_bytes: usize, gate_bytes: usize, up_bytes: usize,
+        down_bytes: usize, n_layers: usize, n_experts: usize, elastic: bool,
+    ) -> Result<Self, String> {
         let g_aligned = ((gate_bytes + 255) / 256) * 256;
         let u_aligned = ((up_bytes + 255) / 256) * 256;
         let d_aligned = ((down_bytes + 255) / 256) * 256;
         let slot_bytes = g_aligned + u_aligned + d_aligned;
         let max_experts = n_layers * n_experts;
         let mut num_slots = (budget_vram_bytes / slot_bytes.max(1)).min(max_experts);
+        let requested = num_slots;
+        if elastic { num_slots = 0; }
         let mut pool_bytes = num_slots * slot_bytes;
         // On Windows WDDM, GPU VA fragmentation or system commit pressure can reject a single
         // large contiguous cuMemAlloc even below cuMemGetInfo's free VRAM. Step down gracefully!
@@ -1008,8 +1048,12 @@ impl VramExpertCache {
         for _ in 0..num_slots {
             slots.push(VramSlot { key: None, last_used: 0, last_step_used: 0 });
         }
-        Ok(Self {
+        let mut cache = Self {
+            chunks: Vec::new(),
+            addresses: Vec::new(),
+            max_slots: requested,
             pool_base,
+            fixed_placement: false,
             pool_bytes,
             slot_bytes,
             num_slots,
@@ -1028,7 +1072,9 @@ impl VramExpertCache {
             staging_idx: 0,
             staging_pinned,
             demote_pinned,
-        })
+        };
+        if elastic { cache.grow(ctx, requested); }
+        Ok(cache)
     }
 
     /// Call once at start of each forward_tokens step: ensures any async promotion DMA
@@ -1056,7 +1102,7 @@ impl VramExpertCache {
         self.clock += 1;
         self.slots[slot].last_used = self.clock;
         self.slots[slot].last_step_used = self.step_id;
-        let base = self.pool_base + (slot * self.slot_bytes) as u64;
+        let base = self.slot_addr(slot);
         Some(VramExpertPtrs {
             gate: base + self.gate_off as u64,
             up: base + self.up_off as u64,
@@ -1098,7 +1144,7 @@ impl VramExpertCache {
         buf[self.gate_off..self.gate_off + gate.len()].copy_from_slice(gate);
         buf[self.up_off..self.up_off + up.len()].copy_from_slice(up);
         buf[self.down_off..self.down_off + down.len()].copy_from_slice(down);
-        let dst_base = self.pool_base + (slot * self.slot_bytes) as u64;
+        let dst_base = self.slot_addr(slot);
         ctx.h2d_async(dst_base, self.staging_pinned[s_idx].ptr, self.slot_bytes, ctx.copy_stream)?;
         self.staging_in_flight[s_idx] = true;
 
@@ -1128,13 +1174,30 @@ impl VramExpertCache {
         up: &[u8],
         down: &[u8],
     ) -> Result<(bool, Option<ExpertKey>), String> {
-        if self.num_slots == 0 || self.map.contains_key(&key) {
-            return Ok((false, None));
+        self.promote(ctx, key, gate, up, down, None, 2).map(|(ok, ev, _)| (ok, ev))
+    }
+
+    // A matching RAM key is an immutable copy of this exact expert. Only a
+    // victim without such a copy needs a reverse DMA and a reserved RAM slot.
+    pub(crate) fn promote(
+        &mut self,
+        ctx: &CudaContext,
+        key: ExpertKey,
+        gate: &[u8],
+        up: &[u8],
+        down: &[u8],
+        ram: Option<&RamExpertCache>,
+        min_gain: u64,
+    ) -> Result<(bool, Option<ExpertKey>, bool), String> {
+        // CPU and GPU expert reductions can differ numerically. Server requests
+        // must not change the arithmetic of later requests with the same seed.
+        if self.fixed_placement || self.num_slots == 0 || self.map.contains_key(&key) {
+            return Ok((false, None, false));
         }
         let cand_freq = self.hit_counts[(key.layer as usize) * self.n_experts + (key.expert as usize)];
         let has_empty = self.filled_slots < self.num_slots;
         if !has_empty && cand_freq < 2 {
-            return Ok((false, None));
+            return Ok((false, None, false));
         }
 
         let mut victim: Option<usize> = None;
@@ -1157,7 +1220,7 @@ impl VramExpertCache {
                 }
                 let f = self.hit_counts[(k.layer as usize) * self.n_experts + (k.expert as usize)] as u64;
                 // Adaptive hysteresis (+25% min +2): eliminates warm-expert ping-pong thrashing!
-                let margin = (f >> 2).max(2);
+                let margin = (f >> 2).max(min_gain);
                 if (cand_freq as u64) >= f + margin {
                     let score = (f << 32) | (s.last_used & 0xFFFF_FFFF);
                     if score < worst_score {
@@ -1169,7 +1232,7 @@ impl VramExpertCache {
         }
 
         let Some(slot) = victim else {
-            return Ok((false, None));
+            return Ok((false, None, false));
         };
 
         let s_idx = self.staging_idx;
@@ -1185,13 +1248,16 @@ impl VramExpertCache {
             buf[self.down_off..self.down_off + down.len()].copy_from_slice(down);
         }
 
-        let dst_base = self.pool_base + (slot * self.slot_bytes) as u64;
+        let dst_base = self.slot_addr(slot);
         let evicted = self.slots[slot].key.take();
+        let backed = evicted.is_some_and(|key| ram.is_some_and(|r| r.contains(key)));
         if let Some(old_k) = evicted {
             self.map.remove(&old_k);
             // 100% ASYNC PIPELINED SWAP: queue D2H demotion followed by H2D promotion on the SAME `copy_stream`!
             // Hardware executes H2D strictly after D2H with ZERO blocking CPU `sync_stream` stall!
-            ctx.d2h_async(self.demote_pinned.ptr, dst_base, self.slot_bytes, ctx.copy_stream)?;
+            if !backed {
+                ctx.d2h_async(self.demote_pinned.ptr, dst_base, self.slot_bytes, ctx.copy_stream)?;
+            }
         } else if is_new_fill {
             self.filled_slots += 1;
         }
@@ -1206,7 +1272,7 @@ impl VramExpertCache {
             last_step_used: self.step_id,
         };
         self.map.insert(key, slot);
-        Ok((true, evicted))
+        Ok((true, evicted.filter(|_| !backed), backed))
     }
 
     /// Explicitly wait for `copy_stream` so any in-flight async D2H demotion in `demote_pinned` is ready to read.
@@ -1229,6 +1295,7 @@ impl VramExpertCache {
     }
 
     pub fn free_with(&mut self, ctx: &CudaContext) {
+        for (ptr, n) in self.chunks.drain(..) { ctx.free(ptr, n * self.slot_bytes); }
         if self.pool_base != 0 {
             ctx.free(self.pool_base, self.pool_bytes);
             self.pool_base = 0;

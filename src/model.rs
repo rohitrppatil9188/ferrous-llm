@@ -78,6 +78,11 @@ pub struct LoadOptions {
     pub max_batch: usize,      // max batch size for prefill / speculative verification (default 16)
     pub decode_batch: usize,   // largest decode batch: 1, or 1 + spec_k with speculation (sizes the CUDA graph reserve)
     pub force_cpu_only: bool,
+    pub elastic: bool,
+    pub backing:bool,
+    pub lookahead:bool,
+    pub context_limit: usize, // logical window for RoPE when KV starts small
+    pub fixed_experts: bool,   // stable CPU/GPU assignment across independent server requests
     pub preload: bool,         // pre-warm Tier 0/1 MoE caches sequentially at load (eliminates cold-start ramp!)
 }
 
@@ -91,6 +96,11 @@ impl Default for LoadOptions {
             max_batch: 16,
             decode_batch: 1,
             force_cpu_only: false,
+            fixed_experts: false,
+            elastic: false,
+            backing:false,
+            lookahead:false,
+            context_limit: 0,
             preload: true,
         }
     }
@@ -263,7 +273,52 @@ pub struct KvCache {
     pub max_seq: usize,
 }
 
+// Compact just the read list. Keep allocation, execution, reduction and
+// promotion order identical to a demand-only wave, including the all-hit case.
+fn demand_index(i: usize, ready: Option<usize>) -> usize {
+    i - usize::from(ready.is_some_and(|p| p < i))
+}
+fn submit_demand(
+    reader: &mut DirectNvmeReader,
+    reqs: &[DirectReadRaw],
+    range: std::ops::Range<usize>,
+    ready: Option<usize>,
+    skips: &mut [[u16; 3]],
+) -> Result<(), String> {
+    let start = demand_index(range.start, ready) * 3;
+    let end = demand_index(range.end, ready) * 3;
+    let (n, offsets) = reader.submit_direct_wave(&reqs[start..end])?;
+    if n != end - start {
+        return Err("Incomplete expert demand submission".into());
+    }
+    let mut j = 0;
+    for i in range {
+        if Some(i) != ready {
+            skips[i].copy_from_slice(&offsets[j..j + 3]);
+            j += 3;
+        }
+    }
+    Ok(())
+}
+#[test]
+fn wave_indices_keep_the_demand_order() {
+    for n in 1..=16 {
+        for r in 0..=n {
+            let ready = (r < n).then_some(r);
+            let expected: Vec<_> = (0..n).filter(|&k| Some(k) != ready).collect();
+            for i in 0..=n {
+                assert_eq!(demand_index(i, ready), expected.iter().filter(|&&k| k < i).count());
+            }
+        }
+    }
+}
 pub struct LlmModel {
+    adaptive_context: bool,
+    ram_ranks: Option<crate::policy::RamRanks>,
+    backing: bool,
+    hints: Option<crate::policy::Hints>,
+    pf_start: Option<Instant>,
+    expert_stats: crate::policy::ExpertStats,
     pub gguf: GgufFile,
     pub cfg: ModelConfig,
     pub tokenizer: Tokenizer,
@@ -292,7 +347,7 @@ pub struct LlmModel {
     pub ram_exp_cache: Option<RamExpertCache>,
     pub nvme_reader: Option<DirectNvmeReader>,
     pending_demote: Option<(usize, ExpertKey, ExpertDiskLoc)>, // (ram_slot, evicted_key, loc) for 100% async D2H!
-    pending_prefetch: Option<(usize, Vec<(ExpertKey, usize, [u16; 3])>)>, // (target_layer, [(key, ram_slot, head_skips)])
+    pending_prefetch: Option<(usize, Vec<(ExpertKey, Option<usize>, [u16; 3])>)>, // (target_layer, [(key, ram_slot, head_skips)])
     prefetch_max_k: usize, // max predicted cold experts to shadow-prefetch per layer (default 2)
 
     // Tier 2 Double-Buffered Zero-Copy Ping-Pong Arenas for 20B+ Dense NVMe Streaming
@@ -565,6 +620,102 @@ pub(crate) fn cpu_gqa_attention_head(
     cpu_gqa_attention_head_slice(q_vec, k_cache, v_cache, kv_heads, kh, hd, t_start, cur_pos, scale, out, &mut scores_buf[..n_ctx]);
 }
 
+// Assign slots in round-robin layer order. RAM continues where VRAM
+// stopped, so both tiers together never overbook the same layer.
+fn warm_quota(layer: usize, layers: usize, slots: usize) -> usize {
+    slots / layers + usize::from(layer < slots % layers)
+}
+
+#[test]
+fn prewarm_uses_every_slot_once() {
+    for (layers, experts) in [(1, 8), (3, 2), (22, 32), (48, 128)] {
+        let total = layers * experts;
+        for gpu in [0, 1, total / 2, 178.min(total), total - 1, total] {
+            for ram in [0, 1, total / 3, total - gpu, total] {
+                let combined = (gpu + ram).min(total);
+                let mut loaded = (0, 0);
+                for i in 0..layers {
+                    let v = warm_quota(i, layers, gpu);
+                    let n = warm_quota(i, layers, combined);
+                    assert!(v <= n && n <= experts);
+                    loaded.0 += v;
+                    loaded.1 += n - v;
+                }
+                assert_eq!(loaded, (gpu, combined - gpu));
+            }
+        }
+    }
+}
+
+// Split gate/up rows by the actual number of routed tokens. Each row
+// has a fixed weight decode cost and a per-token dot product. Each job's
+// prefix is already known from mid_base. Partitioning by the same cuts
+// on every worker gives disjoint, exhaustive ranges, including uneven tails.
+fn gate_row_cut(
+    worker: usize,
+    workers: usize,
+    rows: usize,
+    count: usize,
+    routes: usize,
+    prefix: impl Fn(usize) -> usize,
+) -> usize {
+    if worker == 0 { return 0; }
+    if worker == workers { return count * rows; }
+    // One-token jobs all weigh the same. Preserve the decode fast path.
+    if routes == count {
+        return (worker * (count * rows).div_ceil(workers)).min(count * rows);
+    }
+    let weight = |i| if i == count { routes + count } else { prefix(i) + i };
+    let target = (routes + count) * rows * worker / workers;
+    let mut lo = 0;
+    let mut hi = count;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if weight(mid) * rows <= target { lo = mid; } else { hi = mid; }
+    }
+    let head = weight(lo);
+    lo * rows + (target - head * rows) / (weight(lo + 1) - head)
+}
+
+#[test]
+fn gate_work_partitions_are_disjoint_and_balanced() {
+    for sizes in [&[1][..], &[1, 1, 1], &[16, 1, 1, 8, 2], &[8, 7, 16, 3, 2, 1, 1, 9]] {
+        let count = sizes.len();
+        let routes = sizes.iter().sum();
+        for rows in [1, 17, 1792] {
+            for workers in 1..=16 {
+                let cut = |i| gate_row_cut(i, workers, rows, count, routes,
+                    |n| sizes[..n].iter().sum());
+                assert_eq!(cut(0), 0);
+                assert_eq!(cut(workers), count * rows);
+                for w in 0..workers {
+                    assert!(cut(w) <= cut(w + 1));
+                    if routes != count {
+                        let cost: usize = (cut(w)..cut(w + 1)).map(|r| sizes[r / rows] + 1).sum();
+                        assert!((cost * workers).abs_diff((routes + count) * rows) <= 17 * workers);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn expert_groups(routes: &[(usize, f32)]) -> std::slice::Chunks<'_, (usize, f32)> {
+    // Keep the old batches unchanged. Long lists benefit from the fixed
+    // 2..8-vector VNNI kernels. Never duplicate the final partial group.
+    routes.chunks(if routes.len() > 16 { 8 } else { 16 })
+}
+
+#[test]
+fn wide_expert_groups_preserve_every_route_and_weight() {
+    for n in 0..=128 {
+        let routes: Vec<_> = (0..n).map(|i| (127 - i, (i + 1) as f32 / 129.0)).collect();
+        let parts = expert_groups(&routes);
+        assert!(parts.clone().all(|g| !g.is_empty() && g.len() <= 16));
+        assert_eq!(parts.flatten().copied().collect::<Vec<_>>(), routes);
+    }
+}
+
 impl LlmModel {
     pub fn load<P: AsRef<Path>>(
         path: P,
@@ -828,7 +979,7 @@ impl LlmModel {
         let mut trunk_bytes: u64 = lm_head.buf.bytes as u64;
 
         // Optional LongRoPE frequency factors (Phi-3 / Phi-4): select long if max_seq_len > rope_orig_ctx else short
-        let rope_factor_name = if cfg.max_seq_len > cfg.rope_orig_ctx && gguf.has_tensor("rope_factors_long.weight") {
+        let rope_factor_name = if cfg.max_seq_len.max(opts.context_limit) > cfg.rope_orig_ctx && gguf.has_tensor("rope_factors_long.weight") {
             Some("rope_factors_long.weight")
         } else if gguf.has_tensor("rope_factors_short.weight") {
             Some("rope_factors_short.weight")
@@ -847,6 +998,9 @@ impl LlmModel {
 
         // Allocate Scratch Buffers in VRAM first so budget accounting is exact
         let max_batch = opts.max_batch.max(1);
+        // Wide server blocks only run during prefill. The output projection
+        // sees the final position alone, and decode never needs a wide head.
+        let output_rows = if opts.elastic { max_batch.min(16) } else { max_batch };
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
         let has_any_fused_ffn = (0..cfg.n_layers).any(|l| {
@@ -877,7 +1031,7 @@ impl LlmModel {
             shadow_router_out: GpuBuf::alloc(&cuda, cfg.n_experts.max(1) * 4)?,
             x_q8: GpuBuf::alloc(&cuda, max_batch * q8_blocks * 40)?,
             mid_q8: GpuBuf::alloc(&cuda, max_batch * ((max_ffn + 31) / 32) * 40)?,
-            logits: GpuBuf::alloc(&cuda, max_batch * cfg.vocab_size * 4)?,
+            logits: GpuBuf::alloc(&cuda, output_rows * cfg.vocab_size * 4)?,
             argmax_out: GpuBuf::alloc(&cuda, max_batch * 4 + 16)?,
             d_pos: GpuBuf::alloc(&cuda, 16)?,
             h_x: PinnedBuf::alloc(&cuda, max_batch * cfg.dim * 4)?,
@@ -903,9 +1057,9 @@ impl LlmModel {
             ],
             h_router: PinnedBuf::alloc(&cuda, max_batch * cfg.n_experts.max(1) * 4)?,
             h_shadow_router: PinnedBuf::alloc(&cuda, cfg.n_experts.max(1) * 4)?,
-            h_logits: PinnedBuf::alloc(&cuda, max_batch * cfg.vocab_size * 4)?,
+            h_logits: PinnedBuf::alloc(&cuda, output_rows * cfg.vocab_size * 4)?,
             h_argmax: PinnedBuf::alloc(&cuda, max_batch * 4 + 16)?,
-            h_pos: PinnedBuf::alloc(&cuda, 16)?,
+            h_pos: PinnedBuf::alloc(&cuda, 5 * 8)?,
         };
 
         // Pass 1: Exact VRAM Layer & KV Placement Planner!
@@ -1020,6 +1174,13 @@ impl LlmModel {
                     }
                 }
             }
+        }
+        // Extended server contexts must fit the device plan. Do not let a
+        // forced MoE placement or a CPU KV spill allocate beyond the budget.
+        if opts.fixed_experts && cfg.max_seq_len > 8192
+            && (planned_vram > vram_budget || plan_gpu.iter().any(|gpu| !gpu))
+        {
+            return Err("Long server context requires GPU-resident layers and KV. Lower --ctx-size.".into());
         }
         let h_boundary_gate = if boundary_split_ffn_gu {
             Some(PinnedBuf::alloc(&cuda, max_batch * cfg.ffn_dim * 4)?)
@@ -1528,16 +1689,18 @@ impl LlmModel {
             // Tier 0 VRAM Hot-Expert Cache: use remaining safe VRAM (re-check live free VRAM for WDDM desktop jitter!)
             let used_vram = cuda.allocated_vram.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(vram_start);
             let live_free = cuda.mem_info().map(|(f, _)| f.saturating_sub(180 * 1024 * 1024)).unwrap_or(usize::MAX);
-            let rem_vram = vram_budget.saturating_sub(used_vram).min(live_free);
-            let vc = VramExpertCache::new(&cuda, rem_vram, gb, ub, db, cfg.n_layers, cfg.n_experts)?;
+            let rem_vram = if opts.fixed_experts && !opts.preload { 0 }
+                else { vram_budget.saturating_sub(used_vram).min(live_free) };
+            let mut vc = VramExpertCache::with_policy(&cuda, rem_vram, gb, ub, db, cfg.n_layers, cfg.n_experts, opts.elastic)?;
+            vc.fixed_placement = opts.fixed_experts;
 
             // Tier 1 RAM LRU Expert Cache: fixed budget, zero OOM!
-            let rc = RamExpertCache::new(ram_budget, gb, ub, db, total_experts_in_model)?;
+            let rc = RamExpertCache::with_policy(ram_budget, gb, ub, db, total_experts_in_model, opts.elastic)?;
             let resident_slots = vc.num_slots + rc.capacity_slots();
             moe_whole_model_fits = resident_slots >= total_experts_in_model;
             // Only enable cross-layer shadow-router NVMe prefetch when VRAM+RAM holds < 55% of experts
             // (NVMe-streaming models like 25 GB Qwen3-30B-Q6_K -> +12.7-18.5% faster; 0 overhead on Q2_K/LFM2.5-8B!).
-            moe_shadow_prefetch_en = resident_slots * 100 < total_experts_in_model * 55;
+            moe_shadow_prefetch_en = !opts.fixed_experts && resident_slots * 100 < total_experts_in_model * 55;
 
             eprintln!(
                 "[moe]  Expert size {:.2} MiB | Tier0 VRAM slots: {} ({:.0} MiB, {:.1}% of {}) | Tier1 RAM slots: {} ({:.0} MiB, {:.1}%)",
@@ -1618,7 +1781,26 @@ impl LlmModel {
             45_000.0
         };
 
+        let hints = if opts.lookahead && !moe_whole_model_fits && prefetch_max_k > 0 {
+            crate::policy::Hints::new(cfg.n_layers, cfg.n_experts)
+        } else {
+            None
+        };
+        let hints = hints.filter(|_| ram_exp_cache.as_mut().is_some_and(|r| r.prepare_prediction()));
+        if hints.is_some() {
+            moe_shadow_prefetch_en = true;
+        }
         let mut model = Self {
+            ram_ranks: if opts.backing && !moe_whole_model_fits {
+                crate::policy::RamRanks::new(cfg.n_layers.saturating_mul(cfg.n_experts))
+            } else {
+                None
+            },
+            backing: opts.backing,
+            hints,
+            pf_start: None,
+            expert_stats: Default::default(),
+            adaptive_context: opts.elastic,
             gguf,
             cfg,
             tokenizer,
@@ -1677,7 +1859,7 @@ impl LlmModel {
         };
 
         if opts.preload && model.cfg.n_experts > 0 {
-            model.prewarm_moe_caches()?;
+            model.prewarm_moe_caches(opts.elastic)?;
         }
         if model.cfg.n_experts > 0 {
             model.precapture_moe_graphs()?;
@@ -1692,7 +1874,7 @@ impl LlmModel {
 
     /// Sequential QD=16 startup pre-warming of Tier 0 VRAM (+ Tier 1 RAM when full model fits!)
     /// Uses model's own static router prior (`exp_probs_b` or router L2 norm) — 100% honest cold start!
-    fn prewarm_moe_caches(&mut self) -> Result<(), String> {
+    fn prewarm_moe_caches(&mut self, elastic: bool) -> Result<(), String> {
         let Some(ref vcache) = self.vram_exp_cache else { return Ok(()); };
         let Some(ref rcache) = self.ram_exp_cache else { return Ok(()); };
         let n_exp = self.cfg.n_experts;
@@ -1709,20 +1891,17 @@ impl LlmModel {
         let total_experts = moe_layer_ids.len() * n_exp;
         let v_slots = vcache.num_slots;
         let r_slots = rcache.capacity_slots();
-        let whole_model_fits = v_slots + r_slots >= total_experts;
         let near_full_fits = (v_slots + r_slots) * 100 >= total_experts * 70;
         // Pre-warm sequentially when >= 70% of all MoE experts fit in VRAM + RAM (e.g. LFM2.5-8B 89-100%, Qwen3-30B-Q2_K 70-97%!).
         // On partial-resident 25 GB Q6_K (~41%), leaving VRAM empty lets Prompt Prefill's REAL hot experts fill VRAM immediately!
-        if !near_full_fits {
+        if !near_full_fits && !vcache.fixed_placement {
             return Ok(());
         }
 
         let t0 = Instant::now();
-        let base_v_per_layer = v_slots / moe_layer_ids.len();
-        let rem_v = v_slots % moe_layer_ids.len();
-        let r_target = r_slots.min(total_experts.saturating_sub(v_slots));
-        let base_r_per_layer = r_target / moe_layer_ids.len();
-        let rem_r = r_target % moe_layer_ids.len();
+        // For small fixed caches, initialize just the GPU set. RAM remains demand-loaded.
+        let r_target = if near_full_fits { r_slots.min(total_experts.saturating_sub(v_slots)) } else { 0 };
+        let target = v_slots.min(total_experts) + r_target;
 
         // Build per-layer priority order (highest exp_probs_b or highest router row L2 norm first)
         let mut vram_plan: Vec<(usize, usize)> = Vec::with_capacity(v_slots);
@@ -1730,8 +1909,8 @@ impl LlmModel {
         let mut row_tmp = vec![0.0f32; dim];
 
         for (li, &l) in moe_layer_ids.iter().enumerate() {
-            let v_quota = base_v_per_layer + usize::from(li < rem_v);
-            let r_quota = base_r_per_layer + usize::from(li < rem_r);
+            let v_quota = warm_quota(li, moe_layer_ids.len(), v_slots);
+            let combined_quota = warm_quota(li, moe_layer_ids.len(), target);
             let mut scored: Vec<(usize, f32)> = Vec::with_capacity(n_exp);
             let LayerStorage::Gpu(g) = &self.layers[l] else { unreachable!() };
             if let Some(ref eb) = g.moe_exp_probs_b {
@@ -1755,7 +1934,7 @@ impl LlmModel {
             for (rank, &(e, _)) in scored.iter().enumerate() {
                 if rank < v_quota {
                     vram_plan.push((l, e));
-                } else if rank < v_quota + r_quota {
+                } else if rank < combined_quota {
                     ram_plan.push((l, e));
                 }
             }
@@ -1819,8 +1998,19 @@ impl LlmModel {
 
         // 2. Stream remaining experts ZERO-COPY directly into Tier 1 RAM!
         // Combined with VRAM<->RAM Swap-Demotion: LITERAL 0.00% NVMe misses forever!
+        let mut loaded = 0;
         if !ram_plan.is_empty() {
             for chunk in ram_plan.chunks(5) {
+                if elastic {
+                    let (free, total) = crate::profiler::get_system_ram_bytes();
+                    let reserve = if total >> 20 >= 24576 { 2048 } else { 1536 };
+                    let cache = self.ram_exp_cache.as_ref().unwrap();
+                    let wave = chunk.len() * (cache.total_bytes() / cache.capacity_slots());
+                    if free < ((reserve + 256) * 1048576 + wave) as u64 {
+                        eprintln!("[cache] Stopping prewarm to preserve free system RAM");
+                        break;
+                    }
+                }
                 let mut slots = Vec::with_capacity(chunk.len());
                 {
                     let rcache = self.ram_exp_cache.as_mut().unwrap();
@@ -1856,6 +2046,7 @@ impl LlmModel {
                     }
                 }
                 total_io_bytes += io_b;
+                loaded += chunk.len();
             }
         }
 
@@ -1863,11 +2054,11 @@ impl LlmModel {
         eprintln!(
             "[warm] Preloaded {} VRAM + {} RAM experts ({:.2} GB in {:.2}s = {:.2} GB/s | {})",
             vram_plan.len(),
-            ram_plan.len(),
+            loaded,
             total_io_bytes as f64 / 1e9,
             dt,
             (total_io_bytes as f64 / 1e9) / dt.max(1e-6),
-            if whole_model_fits { "100% MODEL RESIDENT — ZERO NVMe MISSES!" } else { "Tier 0 VRAM hot-started" }
+            if vram_plan.len() + loaded == total_experts { "All experts preloaded" } else { "Tier 0 VRAM hot-started" }
         );
         Ok(())
     }
@@ -2069,6 +2260,124 @@ impl LlmModel {
         Ok(())
     }
 
+
+    /// Only replay an existing single-token CUDA graph. Batched MoE verification
+    /// changed output even with frozen placement, so it never enters this path.
+    pub(crate) fn verification_ready(&self) -> bool {
+        self.can_graph_full && self.cfg.n_experts == 0 && self.tok_emb_gpu_ptr != 0 && self.decode_graph_greedy.is_some()
+    }
+
+    // Queue exact one-token graph replays on one ordered stream. Each has its
+    // own pinned position/token pair. The graph writes result slot zero, so
+    // copy the per-step argmax to slots 1..=n before the next replay.
+    pub(crate) fn greedy_block(&mut self, ids: &[u32], stats: &mut RunStats) -> Result<Vec<u32>, String> {
+        let n = ids.len();
+        if !self.verification_ready()
+            || !(2..=self.scratch.max_batch.min(5)).contains(&n)
+            || n > self.kv.max_seq.saturating_sub(self.kv.pos)
+            || ids.iter().any(|&id| id as usize >= self.cfg.vocab_size)
+        {
+            return Err("Invalid verification window or unavailable decode graph".into());
+        }
+        let graph = self.decode_graph_greedy.unwrap();
+        let stream = self.cuda.compute_stream;
+        let begin = Instant::now();
+        let pairs = &mut self.scratch.h_pos.as_mut_slice()[..n * 8];
+        for (i, (&id, pair)) in ids.iter().zip(pairs.chunks_exact_mut(8)).enumerate() {
+            pair[..4].copy_from_slice(&((self.kv.pos + i) as i32).to_ne_bytes());
+            pair[4..].copy_from_slice(&id.to_ne_bytes());
+        }
+        let submitted = (0..n).try_for_each(|i| -> Result<(), String> {
+            // The size checks above bound both host slices. No host mutation
+            // or reuse is allowed until the stream has drained, even on error.
+            let pos = unsafe { self.scratch.h_pos.ptr.add(i * 8) };
+            let out = unsafe { self.scratch.h_argmax.ptr.add((i + 1) * 4) };
+            self.cuda.h2d_async(self.scratch.d_pos.ptr, pos, 8, stream)?;
+            self.cuda.graph_launch(graph, stream)?;
+            self.cuda.d2h_async(out, self.scratch.argmax_out.ptr, 4, stream)
+        });
+        let finished = self.cuda.sync_stream(stream);
+        submitted?;
+        finished?;
+        self.kv.pos += n;
+        stats.vram_bytes_read += self.trunk_vram_bytes_per_tok * n as u64;
+        stats.pcie_bytes_xfer += 16 * n as u64;
+        stats.t_gpu_trunk_s += dur_s(begin.elapsed());
+        Ok((1..=n).map(|i| self.argmax_row(i)).collect())
+    }
+
+    pub(crate) fn drop_backups(&mut self) {
+        if self.backing {
+            if let (Some(ram), Some(gpu)) = (&mut self.ram_exp_cache, &self.vram_exp_cache) {
+                ram.drop_backups(gpu);
+            }
+        }
+    }
+
+    pub(crate) fn start_reply(&mut self) {
+        self.expert_stats = Default::default();
+        if self.backing {
+            // Prefill can span thousands of blocks. Bound its influence on
+            // the next answer without discarding the frequency ranking.
+            if let Some(v) = &mut self.vram_exp_cache {
+                let high = v.hit_counts.iter().copied().max().unwrap_or(0);
+                let shift = high.checked_ilog2().unwrap_or(0).saturating_sub(6);
+                if shift > 0 {
+                    for count in &mut v.hit_counts {
+                        *count >>= shift;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn report_experts(&self, id: u64) {
+        if self.backing || self.hints.is_some() {
+            let v = &self.expert_stats;
+            eprintln!(
+                "[experts] request {id} backups={} avoided_d2h={} prefetched={} useful={} saved_mib={:.2} prefetch_mib={:.2} wait_ms={:.2} margin={}",
+                v.copies,
+                v.avoided,
+                v.submitted,
+                v.useful,
+                v.avoided as f64 * self.active_expert_bytes as f64 / 1048576.,
+                v.bytes as f64 / 1048576.,
+                v.wait_ns as f64 / 1e6,
+                v.margin()
+            );
+        }
+    }
+    pub(crate) fn cache_window(&mut self) -> crate::elastic::Window<'_> {
+        crate::elastic::Window {
+            device: self.kv.k_layers.iter_mut().chain(&mut self.kv.v_layers).flatten().collect(),
+            host: self.kv.k_cpu_layers.iter_mut().chain(&mut self.kv.v_cpu_layers).flatten().collect(),
+            pool: self.vram_exp_cache.as_mut(),
+            capacity: &mut self.kv.max_seq,
+            pos: self.kv.pos,
+        }
+    }
+
+    pub(crate) fn drain_transfers(&mut self) -> Result<(), String> {
+        self.finish_pending_prefetch(&[], None, false)?;
+        self.flush_pending_demote()?;
+        self.cuda.sync()
+    }
+
+    pub(crate) fn invalidate_kv_graphs(&mut self) {
+        for graph in [self.decode_graph_greedy.take(),self.decode_graph_logits.take()].into_iter().flatten() {
+            self.cuda.graph_exec_destroy(graph);
+        }
+        for (_, graph) in self.decode_graph_batch.drain() {
+            self.cuda.graph_exec_destroy(graph);
+        }
+        for (_, graph) in self.moe_trunk_graphs.drain() {
+            self.cuda.graph_exec_destroy(graph);
+        }
+        for (_, graph) in self.dense_prefix_graphs.drain() {
+            self.cuda.graph_exec_destroy(graph);
+        }
+    }
+
     pub fn reset_cache(&mut self) -> Result<(), String> {
         self.finish_pending_prefetch(&[], None, false)?;
         self.flush_pending_demote()?;
@@ -2248,6 +2557,7 @@ impl LlmModel {
             self.cfg.attn_logit_softcap,
             b_i32,
             stream,
+            self.adaptive_context && self.kv.max_seq >= 4096 && matches!(head_dim, 64 | 128),
         )?;
 
         if ao.ty.uses_q8_1_gpu() && !fuse_q8 {
@@ -2484,7 +2794,23 @@ impl LlmModel {
         greedy_gpu_only: bool,
         stats: &mut RunStats,
     ) -> Result<(Option<u32>, usize), String> {
+        self.forward_block(tokens, is_decode, greedy_gpu_only, stats, false)
+    }
+
+    /// Intermediate prompt blocks update attention and convolution state only.
+    /// The caller must still process a final block with forward_tokens for logits.
+    pub(crate) fn prefill_block(&mut self, tokens: &[u32], stats: &mut RunStats) -> Result<(), String> {
+        self.forward_block(tokens, false, true, stats, true).map(|_| ())
+    }
+
+    fn forward_block(
+        &mut self, tokens: &[u32], is_decode: bool, greedy_gpu_only: bool,
+        stats: &mut RunStats, intermediate: bool,
+    ) -> Result<(Option<u32>, usize), String> {
         let b_cnt = tokens.len();
+        if b_cnt > 16 && (self.cfg.n_experts == 0 || (is_decode && self.adaptive_context)) {
+            return Err("Wide blocks require MoE prompt processing".into());
+        }
         if b_cnt == 0 || b_cnt > self.scratch.max_batch {
             return Err(format!("Invalid batch size {b_cnt} (max {})", self.scratch.max_batch));
         }
@@ -2904,6 +3230,9 @@ impl LlmModel {
         self.flush_pending_demote()?;
         if let Some(vcache) = self.vram_exp_cache.as_mut() {
             vcache.begin_step(&self.cuda)?;
+            if let (Some(rank), Some(ram)) = (&mut self.ram_ranks, &self.ram_exp_cache) {
+                rank.begin(vcache.num_slots + ram.capacity_slots(), is_decode);
+            }
         }
 
         // 1. Lookup token embeddings from mmap on CPU -> pinned H2D into scratch.x
@@ -2927,7 +3256,7 @@ impl LlmModel {
         }
 
         // Upload dynamic d_pos once per step for MoE per-layer trunk CUDA Graphs (B=1..8!)
-        let use_moe_trunk_graph = is_decode && b_cnt <= 8 && self.cfg.n_experts > 0;
+        let use_moe_trunk_graph = (is_decode || intermediate) && b_cnt <= 8 && self.cfg.n_experts > 0;
         self.set_mapped_delta_flag(false);
         if use_moe_trunk_graph {
             unsafe { *(self.scratch.h_pos.ptr as *mut i32) = start_pos as i32; }
@@ -2970,8 +3299,11 @@ impl LlmModel {
                     self.wait_sync_flag(target, stream)?;
                     stats.t_gpu_trunk_s += dur_s(t_tr.elapsed());
                     stats.pcie_bytes_xfer += (b_cnt * (self.cfg.n_experts + dim) * 4) as u64;
-                    let next_is_graphed = (l + 1 == n_layers)
-                        || matches!(&self.layers[l + 1], LayerStorage::Gpu(gn) if gn.is_moe);
+                    let next_is_graphed = match self.layers.get(l + 1) {
+                        Some(LayerStorage::Gpu(next)) => next.is_moe,
+                        Some(_) => false,
+                        None => is_decode, // only the decode head consumes a mapped delta
+                    };
                     self.execute_moe_layer(l, b_cnt, is_decode, true, next_is_graphed, stats)?;
                 } else {
                     let t_tr = Instant::now();
@@ -2988,6 +3320,14 @@ impl LlmModel {
             } else {
                 return Err(format!("Unexpected CpuTiered layer {l} in MoE/full-GPU path"));
             }
+        }
+
+        if intermediate {
+            // No following head reads the mapped delta, so execute_moe_layer
+            // used its ordinary final add. Finish all reads of host scratch.
+            self.cuda.sync_stream(stream)?;
+            self.kv.pos = start_pos + b_cnt;
+            return Ok((None, 0));
         }
 
         // 3. Final RMSNorm + LM Head (CUDA-Graphed + zero-copy mapped delta add + zero-trap spin wait!)
@@ -3225,6 +3565,11 @@ impl LlmModel {
             }
         }
 
+        if is_decode && b_cnt==1 {
+            if let Some(hints)=&mut self.hints {
+                hints.observe(l,expert_routes.keys().copied());
+            }
+        }
         // If an async VRAM->RAM demotion from an earlier layer belongs to THIS layer, commit it before lookup!
         if matches!(self.pending_demote, Some((_, ek, _)) if ek.layer as usize == l) {
             self.flush_pending_demote()?;
@@ -3256,6 +3601,9 @@ impl LlmModel {
             for (eid, routes) in expert_routes {
                 let key = ExpertKey { layer: l as u16, expert: eid as u16 };
                 vcache.record_hit(key);
+                if let Some(rank) = &mut self.ram_ranks {
+                    rank.record(l * n_exp + eid);
+                }
                 if let Some(ptrs) = vcache.get(key) {
                     if is_decode {
                         stats.tier0_vram_hits += 1;
@@ -3270,7 +3618,7 @@ impl LlmModel {
                     protected_ram_slots.push(slot);
                     cpu_ram_hits.push((eid, slot, routes));
                 } else if let Some(pf_slot) = pf_slice.and_then(|v| {
-                    v.iter().find_map(|&(pk, ps, _)| (pk == key).then_some(ps))
+                    v.iter().find_map(|&(pk, ps, _)| (pk == key).then_some(ps).flatten())
                 }) {
                     // Shadow-router HIT: this cold expert is ALREADY streaming in via NVMe DMA since Layer l-1!
                     if is_decode {
@@ -3323,7 +3671,9 @@ impl LlmModel {
             }
 
             if can_batch_gpu {
-                if use_moe_graph && flat.len() <= 32 {
+                // The CPU alternates two mapped control blocks. A third launch
+                // could overwrite the first before the device consumes it.
+                if use_moe_graph && flat.len() <= 2 * max_chunk {
                     // Wave 7I: Indirect-Control Graphed GPU MoE (collapses 3 WDDM launches -> 1 cuGraphLaunch!)
                     for chunk in flat.chunks(max_chunk) {
                         let slot = self.moe_ctrl_slot;
@@ -3437,8 +3787,9 @@ impl LlmModel {
         let has_ram_hits = !cpu_ram_hits.is_empty();
         let has_pf_hits = !pf_hits.is_empty();
         let has_nvme_misses = !nvme_misses.is_empty();
+        let ordered = self.vram_exp_cache.as_ref().unwrap().fixed_placement;
         let has_any_cpu = has_ram_hits || has_pf_hits || has_nvme_misses;
-        let can_shadow_pf = is_decode
+        let can_shadow_pf = is_decode && !ordered && self.hints.as_ref().is_none_or(|p|p.ready())
             && b_cnt == 1
             && self.moe_shadow_prefetch_en
             && self.prefetch_max_k > 0
@@ -3485,7 +3836,7 @@ impl LlmModel {
                 }
                 cpu_all_jobs = cpu_ram_hits;
             } else {
-                // Execute Tier 1 RAM hits right now while GPU AND in-flight Layer l shadow prefetch complete!
+                // A learned read does not change this layer's CPU reduction order.
                 if has_ram_hits {
                     let t_c = Instant::now();
                     self.run_cpu_moe_subset(l, b_cnt, is_gpt_oss, &cpu_ram_hits, true);
@@ -3516,11 +3867,30 @@ impl LlmModel {
             }
         } else {
             // === CASE 2: 1+ UNPREDICTED COLD MISSES (Adaptive Wave-by-Wave NVMe<->CPU Double-Buffering!) ===
+            // A learned prediction occupies a separate page. Classify its key as
+            // an ordinary cold demand until the real router asks for it.
+            let ready = self.pending_prefetch.as_ref().and_then(|(_, items)| {
+                items.iter().find_map(|&(key, slot, skips)| {
+                    if slot.is_some() {
+                        return None;
+                    }
+                    nvme_misses
+                        .iter()
+                        .position(|(id, _)| *id == key.expert as usize)
+                        .map(|i| (i, key, skips))
+                })
+            });
             if self.pending_prefetch.is_some() {
-                let hit_keys: Vec<ExpertKey> = pf_hits
+                let mut hit_keys: Vec<ExpertKey> = pf_hits
                     .iter()
-                    .map(|&(eid, _, _)| ExpertKey { layer: l as u16, expert: eid as u16 })
+                    .map(|&(eid, _, _)| ExpertKey {
+                        layer: l as u16,
+                        expert: eid as u16,
+                    })
                     .collect();
+                if let Some((_, key, _)) = ready {
+                    hit_keys.push(key);
+                }
                 self.finish_pending_prefetch(&hit_keys, if is_decode { Some(stats) } else { None }, is_decode)?;
             }
             if has_pf_hits {
@@ -3534,7 +3904,9 @@ impl LlmModel {
 
             let t_sub = Instant::now();
             {
-                let vcache_hits = &self.vram_exp_cache.as_ref().unwrap().hit_counts;
+                let vcache_hits = self.ram_ranks.as_ref()
+                    .and_then(|r| r.active())
+                    .unwrap_or(&self.vram_exp_cache.as_ref().unwrap().hit_counts);
                 let rcache = self.ram_exp_cache.as_mut().unwrap();
                 for (eid, _) in &nvme_misses {
                     let key = ExpertKey { layer: l as u16, expert: *eid as u16 };
@@ -3542,16 +3914,37 @@ impl LlmModel {
                     protected_ram_slots.push(slot);
                     allocated_slots.push(slot);
                 }
+                if let Some((i, _, _)) = ready {
+                    rcache.use_prediction(allocated_slots[i]);
+                }
             }
             {
                 let LayerStorage::Gpu(g) = &self.layers[l] else { unreachable!() };
                 let rcache = self.ram_exp_cache.as_ref().unwrap();
-                for ((eid, _), &slot) in nvme_misses.iter().zip(allocated_slots.iter()) {
+                for (i, ((eid, _), &slot)) in nvme_misses.iter().zip(allocated_slots.iter()).enumerate() {
+                    if ready.is_some_and(|(j, _, _)| i == j) {
+                        continue;
+                    }
                     let loc = g.moe_expert_locs[*eid];
                     let (gp, gc, up, uc, dp, dc) = rcache.slot_direct_raw_ptrs(slot);
-                    raw_reqs.push(DirectReadRaw { file_offset: loc.gate_off, raw_dst: gp, raw_cap: gc, exact_len: loc.gate_bytes });
-                    raw_reqs.push(DirectReadRaw { file_offset: loc.up_off, raw_dst: up, raw_cap: uc, exact_len: loc.up_bytes });
-                    raw_reqs.push(DirectReadRaw { file_offset: loc.down_off, raw_dst: dp, raw_cap: dc, exact_len: loc.down_bytes });
+                    raw_reqs.push(DirectReadRaw {
+                        file_offset: loc.gate_off,
+                        raw_dst: gp,
+                        raw_cap: gc,
+                        exact_len: loc.gate_bytes,
+                    });
+                    raw_reqs.push(DirectReadRaw {
+                        file_offset: loc.up_off,
+                        raw_dst: up,
+                        raw_cap: uc,
+                        exact_len: loc.up_bytes,
+                    });
+                    raw_reqs.push(DirectReadRaw {
+                        file_offset: loc.down_off,
+                        raw_dst: dp,
+                        raw_cap: dc,
+                        exact_len: loc.down_bytes,
+                    });
                 }
             }
 
@@ -3562,14 +3955,15 @@ impl LlmModel {
                 wave_exps.min(n_miss)
             };
             let mut slot_skips: Vec<[u16; 3]> = vec![[0; 3]; n_miss];
-            let (first_n, first_skips) = self.nvme_reader.as_mut().unwrap().submit_direct_wave(&raw_reqs[..w0_exps * 3])?;
-            for k in 0..first_n {
-                slot_skips[k / 3][k % 3] = first_skips[k];
+            let prepared = ready.map(|(i, _, _)| i);
+            if let Some((i, _, skips)) = ready {
+                slot_skips[i] = skips;
             }
+            submit_demand(self.nvme_reader.as_mut().unwrap(), &raw_reqs, 0..w0_exps, prepared, &mut slot_skips)?;
             t_io_wait_s += dur_s(t_sub.elapsed());
 
             // Run ALL RAM + shadow-prefetched experts on CPU IN PARALLEL with Wave 0 NVMe DMA + GPU!
-            let mut delta_initialized = !cpu_ram_hits.is_empty();
+            let mut delta_initialized = !ordered && !cpu_ram_hits.is_empty();
             if delta_initialized {
                 let t_c = Instant::now();
                 self.run_cpu_moe_subset(l, b_cnt, is_gpt_oss, &cpu_ram_hits, true);
@@ -3613,22 +4007,18 @@ impl LlmModel {
                 let next_e1 = (cur_e1 + wave_exps).min(n_miss);
                 if has_next_wave {
                     let t_ns = Instant::now();
-                    let (n_sub, skips) = self
-                        .nvme_reader
-                        .as_mut()
-                        .unwrap()
-                        .submit_direct_wave(&raw_reqs[next_e0 * 3..next_e1 * 3])?;
-                    for k in 0..n_sub {
-                        let abs_k = next_e0 * 3 + k;
-                        slot_skips[abs_k / 3][abs_k % 3] = skips[k];
-                    }
+                    submit_demand(
+                        self.nvme_reader.as_mut().unwrap(), &raw_reqs, next_e0..next_e1, prepared, &mut slot_skips,
+                    )?;
                     t_io_wait_s += dur_s(t_ns.elapsed());
                 } else if can_shadow_pf {
                     self.launch_shadow_prefetch_next(l, &protected_ram_slots, stats)?;
                 }
 
                 let t_c2 = Instant::now();
-                self.run_cpu_moe_subset(l, b_cnt, is_gpt_oss, &wave_jobs, !delta_initialized);
+                if !ordered {
+                    self.run_cpu_moe_subset(l, b_cnt, is_gpt_oss, &wave_jobs, !delta_initialized);
+                }
                 delta_initialized = true;
                 t_cpu_total_s += dur_s(t_c2.elapsed());
                 nvme_arrived_all.extend(wave_jobs);
@@ -3644,10 +4034,23 @@ impl LlmModel {
             if is_decode {
                 stats.t_nvme_io_s += t_io_wait_s;
                 stats.nvme_bytes_read += io_bytes_total;
+            } else if self.adaptive_context {
+                // Prefill uses a separate stats object. Include reads that occur
+                // immediately after KV growth, before the first sampled token.
+                stats.nvme_bytes_read += io_bytes_total;
+                stats.tier2_nvme_misses += n_miss as u64;
             }
 
             let mut all = cpu_ram_hits;
             all.extend(nvme_arrived_all);
+            if ordered {
+                // A cold read must not move that expert to the end of a floating-point
+                // reduction. All slots are protected until the last wave completes.
+                all.sort_unstable_by_key(|job| job.0);
+                let t = Instant::now();
+                self.run_cpu_moe_subset(l, b_cnt, is_gpt_oss, &all, true);
+                t_cpu_total_s += dur_s(t.elapsed());
+            }
             cpu_all_jobs = all;
         }
 
@@ -3655,6 +4058,8 @@ impl LlmModel {
             if is_decode {
                 stats.t_cpu_experts_s += t_cpu_total_s;
                 stats.pcie_bytes_xfer += (b_cnt * dim * 4) as u64;
+            } else {
+                stats.prompt_cpu_experts_s += t_cpu_total_s;
             }
             if next_is_graphed_consumer {
                 // Wave 7A: ZERO H2D copy + ZERO extra vec_add launch!
@@ -3677,7 +4082,7 @@ impl LlmModel {
 
         // 7. Dynamic Async Hot-Expert Promotion + 100% ASYNC PIPELINED VRAM<->RAM SWAP-DEMOTION!
         // Both D2H demotion and H2D promotion execute asynchronously on `copy_stream` with ZERO blocking sync!
-        if !cpu_all_jobs.is_empty() {
+        if !ordered && !cpu_all_jobs.is_empty() {
             let t_prom = Instant::now();
             let max_promos = {
                 let vcache = self.vram_exp_cache.as_ref().unwrap();
@@ -3704,27 +4109,47 @@ impl LlmModel {
                     LayerStorage::Gpu(g) => g.moe_expert_locs[eid],
                     _ => unreachable!(),
                 };
-                let (promoted, evicted) = {
+                let (promoted, evicted, skipped) = {
                     let vcache = self.vram_exp_cache.as_mut().unwrap();
                     let rcache = self.ram_exp_cache.as_ref().unwrap();
                     let (gb, ub, db) = rcache.slot_slices_sized(slot, loc.gate_bytes, loc.up_bytes, loc.down_bytes);
-                    vcache.maybe_promote_or_swap(&self.cuda, key, gb, ub, db)?
+                    vcache.promote(
+                        &self.cuda,
+                        key,
+                        gb,
+                        ub,
+                        db,
+                        self.backing.then_some(rcache),
+                        if self.backing { self.expert_stats.margin() } else { 2 },
+                    )?
                 };
                 if promoted {
                     let rcache = self.ram_exp_cache.as_mut().unwrap();
+                    let keep = self.backing && rcache.can_keep(self.vram_exp_cache.as_ref().unwrap(), evicted.is_some());
+                    if skipped {
+                        self.expert_stats.avoided += 1;
+                    }
                     if let Some(ev_key) = evicted {
                         // Reserve this RAM slot until async D2H completes on `copy_stream` (ZERO blocking sync!)
                         let ev_loc = match &self.layers[ev_key.layer as usize] {
                             LayerStorage::Gpu(g) => g.moe_expert_locs[ev_key.expert as usize],
                             _ => unreachable!(),
                         };
-                        rcache.reserve_for_demote(slot, key);
-                        self.pending_demote = Some((slot, ev_key, ev_loc));
+                        let dest = if let Some(empty) = keep.then(|| rcache.reserve_empty()).flatten() {
+                            self.expert_stats.copies += 1;
+                            empty
+                        } else {
+                            rcache.reserve_for_demote(slot, key);
+                            slot
+                        };
+                        self.pending_demote = Some((dest, ev_key, ev_loc));
                         if is_decode {
                             stats.pcie_bytes_xfer += ev_loc.total_bytes() as u64;
                         }
-                    } else {
+                    } else if !keep {
                         rcache.remove(key);
+                    } else {
+                        self.expert_stats.copies += 1;
                     }
                     promoted_this_layer += 1;
                     if is_decode {
@@ -3732,6 +4157,10 @@ impl LlmModel {
                         stats.pcie_bytes_xfer += loc.total_bytes() as u64;
                     }
                 }
+            }
+            if self.backing && is_decode {
+                self.expert_stats
+                    .measure(t_cpu_total_s, cpu_all_jobs.len(), dur_s(t_prom.elapsed()), promoted_this_layer);
             }
             if is_decode && promoted_this_layer > 0 {
                 stats.t_vram_promote_s += dur_s(t_prom.elapsed());
@@ -3769,8 +4198,18 @@ impl LlmModel {
         let t_fin = Instant::now();
         let io_b = self.nvme_reader.as_mut().unwrap().finish_direct_wave()?;
         let dt = dur_s(t_fin.elapsed());
+        if let (Some(h), Some(t)) = (&mut self.hints, self.pf_start.take()) {
+            let hits = items.iter().filter(|(key, _, _)| hit_keys.contains(key)).count();
+            let wait = t_fin.elapsed().as_nanos();
+            h.feedback(hits as u32, items.len() as u32, wait, t.elapsed().as_nanos());
+            self.expert_stats.submitted += items.len();
+            self.expert_stats.useful += hits;
+            self.expert_stats.bytes += io_b;
+            self.expert_stats.wait_ns += wait;
+        }
         let rcache = self.ram_exp_cache.as_mut().unwrap();
         for (key, slot, skips) in items {
+            let Some(slot) = slot else { continue };
             if hit_keys.contains(&key) {
                 rcache.commit_prefetched_slot(slot, key, skips);
             } else {
@@ -3833,18 +4272,40 @@ impl LlmModel {
         // High-confidence filter: only shadow-prefetch cold experts in the TOP HALF of shadow top-K
         // (~85-90% precision! Eliminates low-confidence Rank #5-#7 mispredictions that waste single-channel DDR4 DMA!)
         let conf_top = ((top_k + 1) / 2).max(1);
+        if let Some(hints) = &self.hints {
+            // Train on the real router. Reorder only I/O candidates, and only
+            // within the shadow top-k. Never feed these scores into inference.
+            let count = top_k.min(ranked.len());
+            let mut choices: Vec<_> = ranked[..count]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &(e, _))| {
+                    let p = hints.confidence(e);
+                    if i < conf_top || p >= 60 {
+                        Some((e, p + if i == 0 { 40 } else { 0 }))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            choices.sort_by_key(|&(_, p)| std::cmp::Reverse(p));
+            ranked = choices.into_iter().map(|(id, p)| (id, p as f32)).collect();
+        }
         let mut cold_eids: Vec<usize> = Vec::with_capacity(self.prefetch_max_k);
         {
             let vcache = self.vram_exp_cache.as_ref().unwrap();
             let rcache = self.ram_exp_cache.as_ref().unwrap();
             let demote_key = self.pending_demote.map(|(_, ek, _)| ek);
             for &(eid, _) in ranked.iter().take(conf_top) {
-                let key = ExpertKey { layer: next_l as u16, expert: eid as u16 };
+                let key = ExpertKey {
+                    layer: next_l as u16,
+                    expert: eid as u16,
+                };
                 if vcache.contains(key) || rcache.contains(key) || demote_key == Some(key) {
                     continue;
                 }
                 cold_eids.push(eid);
-                if cold_eids.len() >= self.prefetch_max_k {
+                if self.hints.is_some() || cold_eids.len() >= self.prefetch_max_k {
                     break;
                 }
             }
@@ -3854,38 +4315,69 @@ impl LlmModel {
         }
 
         let t_sub = Instant::now();
-        let mut slots: Vec<usize> = Vec::with_capacity(cold_eids.len());
+        let mut slots: Vec<Option<usize>> = Vec::with_capacity(cold_eids.len());
         {
-            let vcache_hits = &self.vram_exp_cache.as_ref().unwrap().hit_counts;
+            let vcache_hits = self.ram_ranks.as_ref()
+                .and_then(|r| r.active())
+                .unwrap_or(&self.vram_exp_cache.as_ref().unwrap().hit_counts);
             let rcache = self.ram_exp_cache.as_mut().unwrap();
             for _ in &cold_eids {
-                let slot = rcache.alloc_prefetch_slot_lfu(protected_ram_slots, vcache_hits, n_exp);
+                let slot = self
+                    .hints
+                    .is_none()
+                    .then(|| rcache.alloc_prefetch_slot_lfu(protected_ram_slots, vcache_hits, n_exp));
                 slots.push(slot);
             }
         }
         let mut raw_reqs: Vec<DirectReadRaw> = Vec::with_capacity(cold_eids.len() * 3);
         {
-            let LayerStorage::Gpu(g_next) = &self.layers[next_l] else { unreachable!() };
+            let LayerStorage::Gpu(g_next) = &self.layers[next_l] else {
+                unreachable!()
+            };
             let rcache = self.ram_exp_cache.as_ref().unwrap();
             for (&eid, &slot) in cold_eids.iter().zip(slots.iter()) {
                 let loc = g_next.moe_expert_locs[eid];
-                let (gp, gc, up, uc, dp, dc) = rcache.slot_direct_raw_ptrs(slot);
-                raw_reqs.push(DirectReadRaw { file_offset: loc.gate_off, raw_dst: gp, raw_cap: gc, exact_len: loc.gate_bytes });
-                raw_reqs.push(DirectReadRaw { file_offset: loc.up_off, raw_dst: up, raw_cap: uc, exact_len: loc.up_bytes });
-                raw_reqs.push(DirectReadRaw { file_offset: loc.down_off, raw_dst: dp, raw_cap: dc, exact_len: loc.down_bytes });
+                let (gp, gc, up, uc, dp, dc) = match slot {
+                    Some(i) => rcache.slot_direct_raw_ptrs(i),
+                    None => rcache.prediction_ptrs(),
+                };
+                raw_reqs.push(DirectReadRaw {
+                    file_offset: loc.gate_off,
+                    raw_dst: gp,
+                    raw_cap: gc,
+                    exact_len: loc.gate_bytes,
+                });
+                raw_reqs.push(DirectReadRaw {
+                    file_offset: loc.up_off,
+                    raw_dst: up,
+                    raw_cap: uc,
+                    exact_len: loc.up_bytes,
+                });
+                raw_reqs.push(DirectReadRaw {
+                    file_offset: loc.down_off,
+                    raw_dst: dp,
+                    raw_cap: dc,
+                    exact_len: loc.down_bytes,
+                });
             }
         }
         let (n_sub, skips) = self.nvme_reader.as_mut().unwrap().submit_direct_wave(&raw_reqs)?;
         debug_assert_eq!(n_sub, raw_reqs.len());
         stats.t_nvme_io_s += dur_s(t_sub.elapsed());
 
-        let mut items: Vec<(ExpertKey, usize, [u16; 3])> = Vec::with_capacity(cold_eids.len());
+        let mut items: Vec<(ExpertKey, Option<usize>, [u16; 3])> = Vec::with_capacity(cold_eids.len());
         for (i, (&eid, &slot)) in cold_eids.iter().zip(slots.iter()).enumerate() {
             items.push((
-                ExpertKey { layer: next_l as u16, expert: eid as u16 },
+                ExpertKey {
+                    layer: next_l as u16,
+                    expert: eid as u16,
+                },
                 slot,
                 [skips[i * 3], skips[i * 3 + 1], skips[i * 3 + 2]],
             ));
+        }
+        if self.hints.is_some() {
+            self.pf_start = Some(t_sub);
         }
         self.pending_prefetch = Some((next_l, items));
         Ok(())
@@ -3935,17 +4427,22 @@ impl LlmModel {
         for (eid, slot, routes) in subset {
             let loc = g.moe_expert_locs[*eid];
             let (g_b, u_b, d_b) = rcache.slot_slices_sized(*slot, loc.gate_bytes, loc.up_bytes, loc.down_bytes);
-            jobs.push(CpuJobDesc {
-                g_bytes: g_b,
-                u_bytes: u_b,
-                d_bytes: d_b,
-                g_bias: gb_cpu.map(|b| &b[*eid * effn..(*eid + 1) * effn]),
-                u_bias: ub_cpu.map(|b| &b[*eid * effn..(*eid + 1) * effn]),
-                d_bias: db_cpu.map(|b| &b[*eid * dim..(*eid + 1) * dim]),
-                routes: routes.as_slice(),
-                mid_base: total_mids,
-            });
-            total_mids += routes.len();
+            // Each expert is fetched once for the entire block. Split just
+            // the routes, preserving their order and each token's reduction.
+            // The CPU quantization kernels accept at most 16 input vectors.
+            for group in expert_groups(routes) {
+                jobs.push(CpuJobDesc {
+                    g_bytes: g_b,
+                    u_bytes: u_b,
+                    d_bytes: d_b,
+                    g_bias: gb_cpu.map(|b| &b[*eid * effn..(*eid + 1) * effn]),
+                    u_bias: ub_cpu.map(|b| &b[*eid * effn..(*eid + 1) * effn]),
+                    d_bias: db_cpu.map(|b| &b[*eid * dim..(*eid + 1) * dim]),
+                    routes: group,
+                    mid_base: total_mids,
+                });
+                total_mids += group.len();
+            }
         }
         if self.cpu_gate.len() < total_mids * effn {
             self.cpu_gate.resize(total_mids * effn, 0.0);
@@ -3955,13 +4452,12 @@ impl LlmModel {
         }
 
         // BARRIER 1: Fused Gate + Up + SwiGLU across all experts in subset
-        let total_gu_rows = jobs.len() * effn;
         let gate_ptr = self.cpu_gate.as_mut_ptr() as usize;
         let cpu_q8_x_ref = &self.cpu_q8_x;
         self.cpu_pool.parallel_for(|tid, nt| {
-            let chunk = (total_gu_rows + nt - 1) / nt;
-            let idx0 = tid * chunk;
-            let idx1 = (idx0 + chunk).min(total_gu_rows);
+            let cut = |id| gate_row_cut(id, nt, effn, jobs.len(), total_mids, |j| jobs[j].mid_base);
+            let idx0 = cut(tid);
+            let idx1 = cut(tid + 1);
             if idx0 >= idx1 {
                 return;
             }
@@ -4800,6 +5296,10 @@ impl Drop for LlmModel {
         }
         for (_, g) in self.dense_head_graphs.drain() {
             self.cuda.graph_exec_destroy(g);
+        }
+        if let Some(ref mut pool) = self.vram_exp_cache {
+            let _ = pool.sync_copy_stream(&self.cuda);
+            pool.free_with(&self.cuda);
         }
         self.scratch.h_x.free_with(&self.cuda);
         self.scratch.h_moe_delta.free_with(&self.cuda);

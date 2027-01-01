@@ -2,6 +2,9 @@
 mod cuda;
 mod deepseek;
 mod dflash2;
+mod elastic;
+mod dspark;
+mod policy;
 #[cfg(unix)]
 mod direct_io_unix;
 mod gguf;
@@ -13,6 +16,7 @@ mod quant;
 mod qwen35;
 mod qwen4;
 mod sampler;
+mod server;
 mod spec;
 mod tiered;
 mod tokenizer;
@@ -90,9 +94,12 @@ impl StreamPrinter {
 
 fn print_usage() {
     eprintln!(
-        r#"ferrous-llm — From-scratch Rust + sm_86 CUDA + AVX2/AVX-512 LLM & MoE Inference Engine
+        r#"ferrous-llm — From-scratch Rust + CUDA + AVX2/AVX-512 LLM & MoE Inference Engine
 
 USAGE:
+  ferrous-llm --version
+  ferrous-llm serve   --model <file.gguf> [--host 127.0.0.1] [--port 8080]
+                      [--api-key KEY] [--max-queue 4] [--ctx-size 2048] [--batch-prefill] [--adaptive] [--thermal-guard]
   ferrous-llm chat    --model <file.gguf> [OPTIONS]   # Interactive live-streaming chat!
   ferrous-llm run     --model <file.gguf> [OPTIONS]
   ferrous-llm bench   --model <file.gguf> [OPTIONS]
@@ -121,6 +128,12 @@ OPTIONS:
   --spec-k <N>          Draft lookahead tokens K (default: 4)
   --runs <N>            Number of timed runs for `bench` (default: 2)
   --think / --no-think  Enable or suppress <think> reasoning block (when supported)
+  --lookahead           Adaptive server: learn cross-layer expert prefetch hints
+  --backing             Adaptive server: keep bounded RAM copies and age expert counts
+  --stable-experts      Adaptive server: disable expert promotions for stable verification
+  --spec auto           Server: measured greedy suffix verification on stable models
+  info --model TARGET --draft-model DSPARK --ctx-size N  Check draft geometry and footprint
+  --adaptive            Server: grow KV on demand, adapt RAM and promote hot experts
   --no-preload          Disable startup MoE cache pre-warming (for cold-start A/B tests)
   --cpu-only            Force tiered CPU/NVMe path for dense layers (testing)
 "#
@@ -128,6 +141,7 @@ OPTIONS:
 }
 
 struct CliArgs {
+    server: server::Config,
     cmd: String,
     model: String,
     prompt: String,
@@ -165,6 +179,10 @@ fn parse_args() -> Result<CliArgs, String> {
         return Err("Missing subcommand".into());
     }
     let cmd = args[1].clone();
+    if cmd == "-V" || cmd == "--version" {
+        println!("ferrous-llm {}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
     if cmd == "-h" || cmd == "--help" {
         print_usage();
         std::process::exit(0);
@@ -172,6 +190,7 @@ fn parse_args() -> Result<CliArgs, String> {
 
     let is_chat_cmd = cmd == "chat";
     let mut cli = CliArgs {
+        server: server::Config::default(),
         cmd,
         model: String::new(),
         prompt: "Explain in 3 concise sentences how Mixture-of-Experts language models achieve fast inference.".to_string(),
@@ -213,6 +232,29 @@ fn parse_args() -> Result<CliArgs, String> {
                 .ok_or_else(|| format!("Missing value for {flag}"))
         };
         match flag {
+            "--help" | "-h" if cli.cmd == "serve" => { print_usage(); std::process::exit(0); }
+            "--host" if cli.cmd == "serve" => { cli.server.host = next(i)?; i += 2; }
+            "--port" if cli.cmd == "serve" => { cli.server.port = next(i)?.parse().map_err(|_| "bad --port")?; i += 2; }
+            "--api-key" if cli.cmd == "serve" => { cli.server.key = Some(next(i)?); i += 2; }
+            "--max-queue" if cli.cmd == "serve" => { cli.server.queue = next(i)?.parse().map_err(|_| "bad --max-queue")?; i += 2; }
+            "--stable-experts" if cli.cmd == "serve" => {
+                cli.server.stable = true;
+                i += 1;
+            }
+            "--lookahead" if cli.cmd == "serve" => {
+                cli.server.lookahead = true;
+                i += 1;
+            }
+            "--backing" if cli.cmd == "serve" => {
+                cli.server.backing = true;
+                i += 1;
+            }
+            "--adaptive" if cli.cmd == "serve" => {
+                cli.server.adaptive = true;
+                i += 1;
+            }
+            "--thermal-guard" if cli.cmd == "serve" => { cli.server.thermal_guard = true; i += 1; }
+            "--batch-prefill" if cli.cmd == "serve" => { cli.server.batch_prefill = true; i += 1; }
             "--model" | "-m" => { cli.model = next(i)?; i += 2; }
             "--prompt" | "-p" => { cli.prompt = next(i)?; i += 2; }
             "--system" | "-sys" => { cli.system = Some(next(i)?); i += 2; }
@@ -223,7 +265,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--max-batch" => { cli.max_batch = next(i)?.parse().map_err(|_| "bad --max-batch")?; i += 2; }
             "--chat" => { cli.chat = true; i += 1; }
             "--max-tokens" | "-n" => { cli.max_tokens = next(i)?.parse().map_err(|_| "bad --max-tokens")?; i += 2; }
-            "--ctx" | "-c" => { cli.ctx = next(i)?.parse().map_err(|_| "bad --ctx")?; i += 2; }
+            "--ctx" | "--ctx-size" | "-c" => { cli.ctx = next(i)?.parse().map_err(|_| "bad --ctx")?; i += 2; }
             "--temp" => { cli.temp = next(i)?.parse().map_err(|_| "bad --temp")?; temp_explicit = true; i += 2; }
             "--top-k" => { cli.top_k = next(i)?.parse().map_err(|_| "bad --top-k")?; i += 2; }
             "--top-p" => { cli.top_p = next(i)?.parse().map_err(|_| "bad --top-p")?; i += 2; }
@@ -257,6 +299,14 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     }
     Ok(cli)
+}
+
+fn report_generation_budget(requested: usize, available: usize) -> usize {
+    let allowed = requested.min(available.max(1));
+    if allowed < requested {
+        eprintln!("[context] Limiting reply to {allowed} of {requested} requested tokens.");
+    }
+    allowed
 }
 
 fn cmd_info(model_path: &str) -> Result<(), String> {
@@ -359,16 +409,30 @@ fn cmd_tokenize(cli: &CliArgs) -> Result<(), String> {
 fn run_main() -> Result<(), String> {
     let cli = parse_args()?;
     if cli.cmd == "info" {
+        if let Some(path) = cli.draft_model.as_deref() {
+            return dspark::inspect(&GgufFile::open(&cli.model)?, path, cli.ctx);
+        }
         return cmd_info(&cli.model);
     }
     if cli.cmd == "tokenize" {
         return cmd_tokenize(&cli);
     }
+    if cli.cmd == "serve" {
+        cli.server.validate(&cli)?;
+    }
 
+    if matches!(cli.spec.as_str(), "draft" | "dflash2") {
+        if let Some(path) = cli.draft_model.as_deref() {
+            if dspark::is_sidecar(&GgufFile::open(path)?) {
+                return Err("Liquid DSpark requires LFM target features and a dedicated draft executor. Use info with --draft-model for a memory estimate.".into());
+            }
+        }
+    }
     let cuda = Arc::new(CudaContext::new(0)?);
     let kernels = Arc::new(GpuKernels::load(&cuda)?);
 
     let spec_mode = match cli.spec.as_str() {
+        "auto" if cli.cmd == "serve" => SpecMode::None,
         "none" => SpecMode::None,
         "ngram" => SpecMode::Ngram { n: 3, k: cli.spec_k },
         "mtp" => SpecMode::Mtp { k: cli.spec_k },
@@ -391,6 +455,18 @@ fn run_main() -> Result<(), String> {
     let peek_arch = {
         let g = GgufFile::open(&cli.model)?;
         let arch_str = g.arch().to_string();
+        if cli.cmd == "serve" {
+            let cap = match arch_str.as_str() {
+                "lfm2" | "lfm2moe" | "qwen3" | "qwen3moe" => 65536,
+                "qwen4exp" => 2048,
+                _ => 8192,
+            };
+            let declared = g.get_u32(&format!("{arch_str}.context_length")).unwrap_or(4096) as usize;
+            let limit = cap.min(declared);
+            if cli.ctx > limit {
+                return Err(format!("Requested --ctx-size exceeds server/model limit of {limit} for {arch_str}"));
+            }
+        }
         if g.get_str("general.type") == Some("mmproj") || arch_str == "clip" {
             return Err(format!(
                 "Unsupported GGUF: '{}' is a vision/multimodal projector (general.architecture = '{}', general.type = '{}'). \
@@ -405,6 +481,9 @@ fn run_main() -> Result<(), String> {
     };
 
     // Detect DeepSeek-V2 / V3 / R1 / Moonlight (`deepseek2`) MLA + MoE architecture early!
+    if cli.cmd == "serve" {
+        return server::run(&cli, &peek_arch, cuda, kernels);
+    }
     if peek_arch == "deepseek2" {
         let t_opts = LoadOptions {
             max_ctx: cli.ctx,
@@ -414,6 +493,11 @@ fn run_main() -> Result<(), String> {
             max_batch: if cli.max_batch > 0 { cli.max_batch } else { 8 },
             decode_batch: if matches!(spec_mode, SpecMode::None) { 1 } else { cli.spec_k + 1 },
             force_cpu_only: cli.cpu_only,
+            fixed_experts: false,
+            elastic: false,
+            backing: false,
+            lookahead: false,
+            context_limit: 0,
             preload: cli.preload,
         };
         let mut ds = deepseek::DeepSeekModel::load(&cli.model, Arc::clone(&cuda), Arc::clone(&kernels), &t_opts)?;
@@ -576,12 +660,13 @@ fn run_main() -> Result<(), String> {
                         }
                     }
                     if !reset_kv && ds.kv_pos + toks.len() + 16 >= ds.max_seq {
+                        eprintln!("[context] Conversation would overflow. Starting a new context with the current turn.");
                         reset_kv = true;
                         let fresh = ds.tokenizer.format_chat_ex(msg, cli.system.as_deref(), cli.think);
                         toks = ds.tokenizer.encode(&fresh, None);
                     }
                     let avail_gen = ds.max_seq.saturating_sub((if reset_kv { 0 } else { ds.kv_pos }) + toks.len() + 2);
-                    let max_gen = cli.max_tokens.min(avail_gen.max(1));
+                    let max_gen = report_generation_budget(cli.max_tokens, avail_gen);
                     print!("\nAI> ");
                     let _ = io::stdout().flush();
                     let mut printer = StreamPrinter::new();
@@ -614,6 +699,11 @@ fn run_main() -> Result<(), String> {
             max_batch: if cli.max_batch > 0 { cli.max_batch } else { 16 },
             decode_batch: if matches!(spec_mode, SpecMode::None) { 1 } else { cli.spec_k + 1 },
             force_cpu_only: cli.cpu_only,
+            fixed_experts: false,
+            elastic: false,
+            backing: false,
+            lookahead: false,
+            context_limit: 0,
             preload: cli.preload,
         };
         let mut q35 = qwen35::Qwen35Model::load(&cli.model, Arc::clone(&cuda), Arc::clone(&kernels), &t_opts)?;
@@ -732,12 +822,13 @@ fn run_main() -> Result<(), String> {
                             }
                         }
                         if !reset_kv && q35.kv_pos + toks_in.len() + 16 >= q35.max_seq {
+                            eprintln!("[context] Conversation would overflow. Starting a new context with the current turn.");
                             reset_kv = true;
                             let fresh = q35.tokenizer.format_chat_ex(msg, cli.system.as_deref(), cli.think);
                             toks_in = q35.tokenizer.encode(&fresh, if !cli.no_bos { None } else { Some(false) });
                         }
                         let avail_gen = q35.max_seq.saturating_sub((if reset_kv { 0 } else { q35.kv_pos }) + toks_in.len() + 2);
-                        let max_gen = cli.max_tokens.min(avail_gen.max(1));
+                        let max_gen = report_generation_budget(cli.max_tokens, avail_gen);
                         let (toks_out, stats) = q35.generate_incremental(&toks_in, &mut history, reset_kv, max_gen, &mut sampler, |_, _| {})?;
                         let dec = q35.tokenizer.decode(&toks_out);
                         eprintln!(
@@ -818,12 +909,13 @@ fn run_main() -> Result<(), String> {
                         }
                     }
                     if !reset_kv && q35.kv_pos + toks.len() + 16 >= q35.max_seq {
+                        eprintln!("[context] Conversation would overflow. Starting a new context with the current turn.");
                         reset_kv = true;
                         let fresh = q35.tokenizer.format_chat_ex(msg, cli.system.as_deref(), think_opt);
                         toks = q35.tokenizer.encode(&fresh, None);
                     }
                     let avail_gen = q35.max_seq.saturating_sub((if reset_kv { 0 } else { q35.kv_pos }) + toks.len() + 2);
-                    let max_gen = cli.max_tokens.min(avail_gen.max(1));
+                    let max_gen = report_generation_budget(cli.max_tokens, avail_gen);
                     print!("\nAI> ");
                     let _ = io::stdout().flush();
                     let mut printer = StreamPrinter::new();
@@ -851,6 +943,11 @@ fn run_main() -> Result<(), String> {
             max_batch: if cli.max_batch > 0 { cli.max_batch } else { (cli.spec_k + 2).max(8) },
             decode_batch: if matches!(spec_mode, SpecMode::None) { 1 } else { cli.spec_k + 1 },
             force_cpu_only: cli.cpu_only,
+            fixed_experts: false,
+            elastic: false,
+            backing: false,
+            lookahead: false,
+            context_limit: 0,
             preload: cli.preload,
         };
         let mut q4 = qwen4::Qwen4Model::load(
@@ -983,12 +1080,13 @@ fn run_main() -> Result<(), String> {
                             }
                         }
                         if !reset_kv && q4.kv_pos + toks_in.len() + 16 >= q4.max_seq {
+                            eprintln!("[context] Conversation would overflow. Starting a new context with the current turn.");
                             reset_kv = true;
                             formatted = q4.tokenizer.format_chat_ex(msg, cli.system.as_deref(), cli.think);
                             toks_in = q4.tokenizer.encode(&formatted, if !cli.no_bos { None } else { Some(false) });
                         }
                         let avail_gen = q4.max_seq.saturating_sub((if reset_kv { 0 } else { q4.kv_pos }) + toks_in.len() + 2);
-                        let max_gen = cli.max_tokens.min(avail_gen.max(1));
+                        let max_gen = report_generation_budget(cli.max_tokens, avail_gen);
                         let (toks_out, stats) = q4.generate_incremental(&toks_in, &mut history, reset_kv, max_gen, &mut sampler, spec_mode, |_, _| {})?;
                         let dec = q4.tokenizer.decode(&toks_out);
                         sum_tps += stats.decode_tps();
@@ -1101,12 +1199,13 @@ fn run_main() -> Result<(), String> {
                         }
                     }
                     if !reset_kv && q4.kv_pos + toks.len() + 16 >= q4.max_seq {
+                        eprintln!("[context] Conversation would overflow. Starting a new context with the current turn.");
                         reset_kv = true;
                         let fresh = q4.tokenizer.format_chat_ex(msg, cli.system.as_deref(), think_opt);
                         toks = q4.tokenizer.encode(&fresh, None);
                     }
                     let avail_gen = q4.max_seq.saturating_sub((if reset_kv { 0 } else { q4.kv_pos }) + toks.len() + 2);
-                    let max_gen = cli.max_tokens.min(avail_gen.max(1));
+                    let max_gen = report_generation_budget(cli.max_tokens, avail_gen);
                     print!("\nAI> ");
                     let _ = io::stdout().flush();
                     let mut printer = StreamPrinter::new();
@@ -1148,6 +1247,11 @@ fn run_main() -> Result<(), String> {
             max_batch: 16,
             decode_batch: 1,
             force_cpu_only: false,
+            fixed_experts: false,
+            elastic: false,
+            backing: false,
+            lookahead: false,
+            context_limit: 0,
             preload: false,
         };
         eprintln!("[spec] Loading draft model: {dp}");
@@ -1164,6 +1268,11 @@ fn run_main() -> Result<(), String> {
         max_batch: if cli.max_batch > 0 { cli.max_batch } else { (cli.spec_k + 2).max(16) },
         decode_batch: if matches!(spec_mode, SpecMode::None) { 1 } else { cli.spec_k + 1 },
         force_cpu_only: cli.cpu_only,
+        fixed_experts: false,
+            elastic: false,
+            backing: false,
+            lookahead: false,
+            context_limit: 0,
         preload: cli.preload,
     };
     let mut model = LlmModel::load(&cli.model, Arc::clone(&cuda), Arc::clone(&kernels), &t_opts)?;
@@ -1286,13 +1395,14 @@ fn run_main() -> Result<(), String> {
                     }
                 }
                 if !reset_kv && model.kv.pos + turn_tokens.len() + 16 >= model.kv.max_seq {
+                    eprintln!("[context] Conversation would overflow. Starting a new context with the current turn.");
                     reset_kv = true;
                     let fresh_text = model.tokenizer.format_chat_ex(user_msg, cli.system.as_deref(), think_opt);
                     turn_tokens = model.tokenizer.encode(&fresh_text, None);
                 }
 
                 let avail_gen = model.kv.max_seq.saturating_sub((if reset_kv { 0 } else { model.kv.pos }) + turn_tokens.len() + 2);
-                let max_gen = cli.max_tokens.min(avail_gen.max(1));
+                let max_gen = report_generation_budget(cli.max_tokens, avail_gen);
 
                 print!("\nAI> ");
                 let _ = io::stdout().flush();
@@ -1445,12 +1555,13 @@ fn run_main() -> Result<(), String> {
                         }
                     }
                     if !reset_kv && model.kv.pos + toks_in.len() + 16 >= model.kv.max_seq {
+                        eprintln!("[context] Conversation would overflow. Starting a new context with the current turn.");
                         reset_kv = true;
                         formatted = model.tokenizer.format_chat_ex(msg, cli.system.as_deref(), cli.think);
                         toks_in = model.tokenizer.encode(&formatted, if !cli.no_bos { None } else { Some(false) });
                     }
                     let avail_gen = model.kv.max_seq.saturating_sub((if reset_kv { 0 } else { model.kv.pos }) + toks_in.len() + 2);
-                    let max_gen = cli.max_tokens.min(avail_gen.max(1));
+                    let max_gen = report_generation_budget(cli.max_tokens, avail_gen);
                     let (toks_out, stats) = generate_incremental(
                         &mut model,
                         draft_model.as_mut(),

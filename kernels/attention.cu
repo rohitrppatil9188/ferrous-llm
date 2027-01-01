@@ -40,7 +40,62 @@ extern "C" __global__ void kv_cache_update_f16(
 //   - Optional output gate (`out_gate != nullptr`, Qwen4 gated attention: out *= sigmoid(out_gate)!)
 // Grid: (n_q_heads, B, 1), Block: (128, 1, 1) -> 4 warps cooperate over sequence length
 // ============================================================================
-extern "C" __global__ void gqa_attention_f16(
+// Keep the four original, interleaved online softmax chains in exactly
+// the same order. Fetch several independent rows before waiting on a dot
+// product. The tail is scalar and cannot read beyond the causal boundary.
+template<int R, int N>
+__device__ __forceinline__ void gqa_rows(
+    const __half* K, const __half* V, const float* Q, int start, int end,
+    int lane, size_t stride, size_t off, float scale, float& m, float& l, float* acc
+) {
+    float query[R], sum[R];
+    #pragma unroll
+    for (int r=0;r<R;++r) { query[r]=Q[lane+32*r]; sum[r]=0.f; }
+    int t=start;
+    for (; t+4*(N-1)<=end; t+=4*N) {
+        float keys[N][R], values[N][R];
+        #pragma unroll
+        for (int i=0;i<N;++i) {
+            size_t row=(size_t)(t+4*i)*stride+off+lane;
+            #pragma unroll
+            for (int r=0;r<R;++r) {
+                keys[i][r]=__half2float(K[row+32*r]);
+                values[i][r]=__half2float(V[row+32*r]);
+            }
+        }
+        #pragma unroll
+        for (int i=0;i<N;++i) {
+            float dot=0.f;
+            #pragma unroll
+            for (int r=0;r<R;++r) dot=fmaf(query[r],keys[i][r],dot);
+            float score=__shfl_sync(0xffffffffu,warp_reduce_sum(dot),0)*scale;
+            float top=fmaxf(m,score);
+            float alpha=expf(m-top), p=expf(score-top);
+            l=l*alpha+p;
+            #pragma unroll
+            for (int r=0;r<R;++r) sum[r]=fmaf(p,values[i][r],sum[r]*alpha);
+            m=top;
+        }
+    }
+    for (; t<=end;t+=4) {
+        size_t row=(size_t)t*stride+off+lane;
+        float dot=0.f;
+        #pragma unroll
+        for (int r=0;r<R;++r) dot=fmaf(query[r],__half2float(K[row+32*r]),dot);
+        float score=__shfl_sync(0xffffffffu,warp_reduce_sum(dot),0)*scale;
+        float top=fmaxf(m,score);
+        float alpha=expf(m-top), p=expf(score-top);
+        l=l*alpha+p;
+        #pragma unroll
+        for (int r=0;r<R;++r) sum[r]=fmaf(p,__half2float(V[row+32*r]),sum[r]*alpha);
+        m=top;
+    }
+    #pragma unroll
+    for (int r=0;r<R;++r) acc[r]=sum[r];
+}
+
+template<bool Tiled>
+__device__ __forceinline__ void gqa_impl(
     const float* __restrict__ Q,         // [B, n_q_heads, head_dim]
     const __half* __restrict__ K_cache,  // [max_seq, n_kv_heads, head_dim]
     const __half* __restrict__ V_cache,  // [max_seq, n_kv_heads, head_dim]
@@ -89,7 +144,11 @@ extern "C" __global__ void gqa_attention_f16(
     size_t kv_stride = (size_t)n_kv_heads * head_dim;
     size_t kh_off = (size_t)kh * head_dim;
 
-    for (int t = t_start + warp_id; t <= cur_pos; t += 4) {
+    if (Tiled && head_dim==64 && softcap<=0.f) {
+        gqa_rows<2,8>(K_cache,V_cache,s_q,t_start+warp_id,cur_pos,lane,kv_stride,kh_off,scale,m_w,l_w,o_reg);
+    } else if (Tiled && head_dim==128 && softcap<=0.f) {
+        gqa_rows<4,4>(K_cache,V_cache,s_q,t_start+warp_id,cur_pos,lane,kv_stride,kh_off,scale,m_w,l_w,o_reg);
+    } else for (int t = t_start + warp_id; t <= cur_pos; t += 4) {
         const __half* k_ptr = K_cache + (size_t)t * kv_stride + kh_off;
         const __half* v_ptr = V_cache + (size_t)t * kv_stride + kh_off;
 
@@ -185,6 +244,48 @@ extern "C" __global__ void gqa_attention_f16(
             }
         }
     }
+}
+
+extern "C" __global__ void gqa_attention_f16(
+    const float* __restrict__ Q,         // [B, n_q_heads, head_dim]
+    const __half* __restrict__ K_cache,  // [max_seq, n_kv_heads, head_dim]
+    const __half* __restrict__ V_cache,  // [max_seq, n_kv_heads, head_dim]
+    const float* __restrict__ sinks,     // optional [n_q_heads] or nullptr
+    const float* __restrict__ out_gate,  // optional [B, n_q_heads, head_dim] (Qwen4 sigmoid gate!)
+    float* __restrict__ out,             // [B, n_q_heads, head_dim] (optional if out_q8 != nullptr)
+    block_q8_1* __restrict__ out_q8,     // optional [B, n_q_heads * (head_dim / 32)] fused Q8_1!
+    int n_q_heads,
+    int n_kv_heads,
+    int head_dim,
+    int start_pos,
+    const int* __restrict__ d_pos_ptr,
+    int window_size,
+    float scale,
+    float softcap
+) {
+    gqa_impl<false>(Q,K_cache,V_cache,sinks,out_gate,out,out_q8,n_q_heads,n_kv_heads,
+        head_dim,start_pos,d_pos_ptr,window_size,scale,softcap);
+}
+
+extern "C" __global__ void gqa_attention_f16_tiled(
+    const float* __restrict__ Q,         // [B, n_q_heads, head_dim]
+    const __half* __restrict__ K_cache,  // [max_seq, n_kv_heads, head_dim]
+    const __half* __restrict__ V_cache,  // [max_seq, n_kv_heads, head_dim]
+    const float* __restrict__ sinks,     // optional [n_q_heads] or nullptr
+    const float* __restrict__ out_gate,  // optional [B, n_q_heads, head_dim] (Qwen4 sigmoid gate!)
+    float* __restrict__ out,             // [B, n_q_heads, head_dim] (optional if out_q8 != nullptr)
+    block_q8_1* __restrict__ out_q8,     // optional [B, n_q_heads * (head_dim / 32)] fused Q8_1!
+    int n_q_heads,
+    int n_kv_heads,
+    int head_dim,
+    int start_pos,
+    const int* __restrict__ d_pos_ptr,
+    int window_size,
+    float scale,
+    float softcap
+) {
+    gqa_impl<true>(Q,K_cache,V_cache,sinks,out_gate,out,out_q8,n_q_heads,n_kv_heads,
+        head_dim,start_pos,d_pos_ptr,window_size,scale,softcap);
 }
 
 // ============================================================================

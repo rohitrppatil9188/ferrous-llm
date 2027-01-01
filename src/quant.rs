@@ -824,6 +824,9 @@ pub struct CpuQ8Block {
     pub s: f32,      // d * sum(qs[0..32])
     pub s0: f32,     // d * sum(qs[0..16])
     pub s1: f32,     // d * sum(qs[16..32])
+    // Four adjacent blocks share a transposed copy of their scales and
+    // half sums. This uses the final 16 bytes of the existing cache line.
+    pub(crate) lanes: [f32; 4],
 }
 
 pub fn quantize_f32_to_cpu_q8(x: &[f32], out: &mut Vec<CpuQ8Block>) {
@@ -860,7 +863,26 @@ pub fn quantize_f32_to_cpu_q8(x: &[f32], out: &mut Vec<CpuQ8Block>) {
             s0: d * sum0 as f32,
             s1: d * sum1 as f32,
             qs,
+            lanes: [0.; 4],
         });
+    }
+    pack_q8_lanes(out);
+}
+
+// _mm_load_ps reads a full aligned lane group. Quantized rows begin at
+// block zero and K-quant kernels advance by four blocks per half tile.
+const _: () = assert!(std::mem::size_of::<CpuQ8Block>() == 64
+    && std::mem::offset_of!(CpuQ8Block, lanes) == 48);
+
+/// Run once per activation row, before sharing it across the worker pool.
+/// All values are copied as f32. No changes to quantization or to the
+/// order of operations inside the dot product.
+#[inline]
+pub(crate) fn pack_q8_lanes(blocks: &mut [CpuQ8Block]) {
+    for group in blocks.chunks_exact_mut(4) {
+        group[0].lanes = [group[0].d, group[1].d, group[2].d, group[3].d];
+        group[1].lanes = [group[0].s0, group[1].s0, group[2].s0, group[3].s0];
+        group[2].lanes = [group[0].s1, group[1].s1, group[2].s1, group[3].s1];
     }
 }
 
@@ -1672,9 +1694,9 @@ unsafe fn vec_dot_q2_k_multi_vnni(w_row: &[u8], xs_q8: &[&[CpuQ8Block]], outs: &
                 let sc_lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_and_si128(sc8, mask_lo4)));
                 let sc_hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16::<4>(sc8), mask_lo4)));
 
-                let xd4 = _mm_setr_ps(xq0.d, xq1.d, xq2.d, xq3.d);
+                let xd4 = _mm_load_ps(xq0.lanes.as_ptr());
                 let xd8 = _mm256_set_m128(xd4, xd4);
-                let xs8 = _mm256_setr_ps(xq0.s0, xq1.s0, xq2.s0, xq3.s0, xq0.s1, xq1.s1, xq2.s1, xq3.s1);
+                let xs8 = _mm256_set_m128(_mm_load_ps(xq2.lanes.as_ptr()), _mm_load_ps(xq1.lanes.as_ptr()));
 
                 acc_v = _mm256_fmadd_ps(_mm256_mul_ps(v_d, sc_lo), _mm256_mul_ps(xd8, sums_f), acc_v);
                 acc_v = _mm256_fnmadd_ps(_mm256_mul_ps(v_dmin, sc_hi), xs8, acc_v);
@@ -1729,9 +1751,9 @@ unsafe fn vec_dot_q2_k_multi_vnni(w_row: &[u8], xs_q8: &[&[CpuQ8Block]], outs: &
                 let p3 = _mm256_dpbusd_epi32(zero, u3, _mm256_load_si256(xq3.qs.as_ptr() as *const __m256i));
 
                 let sums_f = _mm256_cvtepi32_ps(_mm256_hadd_epi32(_mm256_hadd_epi32(p0, p1), _mm256_hadd_epi32(p2, p3)));
-                let xd4 = _mm_setr_ps(xq0.d, xq1.d, xq2.d, xq3.d);
+                let xd4 = _mm_load_ps(xq0.lanes.as_ptr());
                 let xd8 = _mm256_set_m128(xd4, xd4);
-                let xs8 = _mm256_setr_ps(xq0.s0, xq1.s0, xq2.s0, xq3.s0, xq0.s1, xq1.s1, xq2.s1, xq3.s1);
+                let xs8 = _mm256_set_m128(_mm_load_ps(xq2.lanes.as_ptr()), _mm_load_ps(xq1.lanes.as_ptr()));
 
                 accs[bi] = _mm256_fmadd_ps(d_sc, _mm256_mul_ps(xd8, sums_f), accs[bi]);
                 accs[bi] = _mm256_fnmadd_ps(m_sc, xs8, accs[bi]);
@@ -1789,9 +1811,9 @@ unsafe fn vec_dot_q2_k_multi_vnni_const<const B: usize>(w_row: &[u8], xs_q8: &[&
                 let p3 = _mm256_dpbusd_epi32(zero, u3, _mm256_load_si256(xq3.qs.as_ptr() as *const __m256i));
 
                 let sums_f = _mm256_cvtepi32_ps(_mm256_hadd_epi32(_mm256_hadd_epi32(p0, p1), _mm256_hadd_epi32(p2, p3)));
-                let xd4 = _mm_setr_ps(xq0.d, xq1.d, xq2.d, xq3.d);
+                let xd4 = _mm_load_ps(xq0.lanes.as_ptr());
                 let xd8 = _mm256_set_m128(xd4, xd4);
-                let xs8 = _mm256_setr_ps(xq0.s0, xq1.s0, xq2.s0, xq3.s0, xq0.s1, xq1.s1, xq2.s1, xq3.s1);
+                let xs8 = _mm256_set_m128(_mm_load_ps(xq2.lanes.as_ptr()), _mm_load_ps(xq1.lanes.as_ptr()));
 
                 accs[bi] = _mm256_fmadd_ps(d_sc, _mm256_mul_ps(xd8, sums_f), accs[bi]);
                 accs[bi] = _mm256_fnmadd_ps(m_sc, xs8, accs[bi]);
@@ -1876,9 +1898,9 @@ unsafe fn vec_dot_q3_k_multi_vnni_const<const B: usize>(w_row: &[u8], xs_q8: &[&
                 let p3 = _mm256_dpbusd_epi32(zero, u3, _mm256_load_si256(xq3.qs.as_ptr() as *const __m256i));
 
                 let sums_f = _mm256_cvtepi32_ps(_mm256_hadd_epi32(_mm256_hadd_epi32(p0, p1), _mm256_hadd_epi32(p2, p3)));
-                let xd4 = _mm_setr_ps(xq0.d, xq1.d, xq2.d, xq3.d);
+                let xd4 = _mm_load_ps(xq0.lanes.as_ptr());
                 let xd8 = _mm256_set_m128(xd4, xd4);
-                let xs8 = _mm256_setr_ps(xq0.s0, xq1.s0, xq2.s0, xq3.s0, xq0.s1, xq1.s1, xq2.s1, xq3.s1);
+                let xs8 = _mm256_set_m128(_mm_load_ps(xq2.lanes.as_ptr()), _mm_load_ps(xq1.lanes.as_ptr()));
 
                 let term = _mm256_fmsub_ps(xd8, sums_f, _mm256_mul_ps(four_f, xs8));
                 accs[bi] = _mm256_fmadd_ps(dl_v, term, accs[bi]);
@@ -1975,9 +1997,9 @@ unsafe fn vec_dot_q3_k_multi_vnni(w_row: &[u8], xs_q8: &[&[CpuQ8Block]], outs: &
                 let sc8 = _mm_shuffle_epi8(_mm_cvtsi64_si128(sc_halves[half] as i64), deinterleave);
                 let sc_f = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(sc8), bias32));
 
-                let xd4 = _mm_setr_ps(xq0.d, xq1.d, xq2.d, xq3.d);
+                let xd4 = _mm_load_ps(xq0.lanes.as_ptr());
                 let xd8 = _mm256_set_m128(xd4, xd4);
-                let xs8 = _mm256_setr_ps(xq0.s0, xq1.s0, xq2.s0, xq3.s0, xq0.s1, xq1.s1, xq2.s1, xq3.s1);
+                let xs8 = _mm256_set_m128(_mm_load_ps(xq2.lanes.as_ptr()), _mm_load_ps(xq1.lanes.as_ptr()));
 
                 let term = _mm256_fmsub_ps(xd8, sums_f, _mm256_mul_ps(four_f, xs8));
                 acc_v = _mm256_fmadd_ps(_mm256_mul_ps(v_dall, sc_f), term, acc_v);
@@ -2045,9 +2067,9 @@ unsafe fn vec_dot_q3_k_multi_vnni(w_row: &[u8], xs_q8: &[&[CpuQ8Block]], outs: &
                 let p3 = _mm256_dpbusd_epi32(zero, u3, _mm256_load_si256(xq3.qs.as_ptr() as *const __m256i));
 
                 let sums_f = _mm256_cvtepi32_ps(_mm256_hadd_epi32(_mm256_hadd_epi32(p0, p1), _mm256_hadd_epi32(p2, p3)));
-                let xd4 = _mm_setr_ps(xq0.d, xq1.d, xq2.d, xq3.d);
+                let xd4 = _mm_load_ps(xq0.lanes.as_ptr());
                 let xd8 = _mm256_set_m128(xd4, xd4);
-                let xs8 = _mm256_setr_ps(xq0.s0, xq1.s0, xq2.s0, xq3.s0, xq0.s1, xq1.s1, xq2.s1, xq3.s1);
+                let xs8 = _mm256_set_m128(_mm_load_ps(xq2.lanes.as_ptr()), _mm_load_ps(xq1.lanes.as_ptr()));
 
                 let term = _mm256_fmsub_ps(xd8, sums_f, _mm256_mul_ps(four_f, xs8));
                 accs[bi] = _mm256_fmadd_ps(dl_v, term, accs[bi]);
@@ -2540,9 +2562,9 @@ unsafe fn vec_dot_q6_k_multi_vnni_const<const B: usize>(w_row: &[u8], xs_q8: &[&
                 let p3 = _mm256_dpbusd_epi32(zero, u3, _mm256_load_si256(xq3.qs.as_ptr() as *const __m256i));
 
                 let sums_f = _mm256_cvtepi32_ps(_mm256_hadd_epi32(_mm256_hadd_epi32(p0, p1), _mm256_hadd_epi32(p2, p3)));
-                let xd4 = _mm_setr_ps(xq0.d, xq1.d, xq2.d, xq3.d);
+                let xd4 = _mm_load_ps(xq0.lanes.as_ptr());
                 let xd8 = _mm256_set_m128(xd4, xd4);
-                let xs8 = _mm256_setr_ps(xq0.s0, xq1.s0, xq2.s0, xq3.s0, xq0.s1, xq1.s1, xq2.s1, xq3.s1);
+                let xs8 = _mm256_set_m128(_mm_load_ps(xq2.lanes.as_ptr()), _mm_load_ps(xq1.lanes.as_ptr()));
 
                 let term = _mm256_fmsub_ps(xd8, sums_f, _mm256_mul_ps(c32, xs8));
                 accs[bi] = _mm256_fmadd_ps(d_sc, term, accs[bi]);
@@ -2626,9 +2648,9 @@ unsafe fn vec_dot_q6_k_multi_vnni(w_row: &[u8], xs_q8: &[&[CpuQ8Block]], outs: &
                 let sc8 = _mm_shuffle_epi8(_mm_loadl_epi64(blk.add(192 + half * 8) as *const __m128i), deinterleave);
                 let sc_f = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(sc8));
 
-                let xd4 = _mm_setr_ps(xq0.d, xq1.d, xq2.d, xq3.d);
+                let xd4 = _mm_load_ps(xq0.lanes.as_ptr());
                 let xd8 = _mm256_set_m128(xd4, xd4);
-                let xs8 = _mm256_setr_ps(xq0.s0, xq1.s0, xq2.s0, xq3.s0, xq0.s1, xq1.s1, xq2.s1, xq3.s1);
+                let xs8 = _mm256_set_m128(_mm_load_ps(xq2.lanes.as_ptr()), _mm_load_ps(xq1.lanes.as_ptr()));
 
                 let term = _mm256_fmsub_ps(xd8, sums_f, _mm256_mul_ps(c32, xs8));
                 acc_v = _mm256_fmadd_ps(_mm256_mul_ps(v_d, sc_f), term, acc_v);
@@ -2687,9 +2709,9 @@ unsafe fn vec_dot_q6_k_multi_vnni(w_row: &[u8], xs_q8: &[&[CpuQ8Block]], outs: &
                 let p3 = _mm256_dpbusd_epi32(zero, u3, _mm256_load_si256(xq3.qs.as_ptr() as *const __m256i));
 
                 let sums_f = _mm256_cvtepi32_ps(_mm256_hadd_epi32(_mm256_hadd_epi32(p0, p1), _mm256_hadd_epi32(p2, p3)));
-                let xd4 = _mm_setr_ps(xq0.d, xq1.d, xq2.d, xq3.d);
+                let xd4 = _mm_load_ps(xq0.lanes.as_ptr());
                 let xd8 = _mm256_set_m128(xd4, xd4);
-                let xs8 = _mm256_setr_ps(xq0.s0, xq1.s0, xq2.s0, xq3.s0, xq0.s1, xq1.s1, xq2.s1, xq3.s1);
+                let xs8 = _mm256_set_m128(_mm_load_ps(xq2.lanes.as_ptr()), _mm_load_ps(xq1.lanes.as_ptr()));
 
                 let term = _mm256_fmsub_ps(xd8, sums_f, _mm256_mul_ps(c32, xs8));
                 accs[bi] = _mm256_fmadd_ps(d_sc, term, accs[bi]);
@@ -3078,9 +3100,9 @@ unsafe fn vec_dot_q6_k_2row_vnni(w0: &[u8], w1: &[u8], x_q8: &[CpuQ8Block]) -> (
             let xv1 = _mm256_load_si256(xq1.qs.as_ptr() as *const __m256i);
             let xv2 = _mm256_load_si256(xq2.qs.as_ptr() as *const __m256i);
             let xv3 = _mm256_load_si256(xq3.qs.as_ptr() as *const __m256i);
-            let xd4 = _mm_setr_ps(xq0.d, xq1.d, xq2.d, xq3.d);
+            let xd4 = _mm_load_ps(xq0.lanes.as_ptr());
             let xd8 = _mm256_set_m128(xd4, xd4);
-            let xs32 = _mm256_mul_ps(c32, _mm256_setr_ps(xq0.s0, xq1.s0, xq2.s0, xq3.s0, xq0.s1, xq1.s1, xq2.s1, xq3.s1));
+            let xs32 = _mm256_mul_ps(c32, _mm256_set_m128(_mm_load_ps(xq2.lanes.as_ptr()), _mm_load_ps(xq1.lanes.as_ptr())));
 
             // Row 0
             {
@@ -3159,9 +3181,9 @@ unsafe fn vec_dot_q2_k_2row_vnni(w0: &[u8], w1: &[u8], x_q8: &[CpuQ8Block]) -> (
             let xv1 = _mm256_load_si256(xq1.qs.as_ptr() as *const __m256i);
             let xv2 = _mm256_load_si256(xq2.qs.as_ptr() as *const __m256i);
             let xv3 = _mm256_load_si256(xq3.qs.as_ptr() as *const __m256i);
-            let xd4 = _mm_setr_ps(xq0.d, xq1.d, xq2.d, xq3.d);
+            let xd4 = _mm_load_ps(xq0.lanes.as_ptr());
             let xd8 = _mm256_set_m128(xd4, xd4);
-            let xs8 = _mm256_setr_ps(xq0.s0, xq1.s0, xq2.s0, xq3.s0, xq0.s1, xq1.s1, xq2.s1, xq3.s1);
+            let xs8 = _mm256_set_m128(_mm_load_ps(xq2.lanes.as_ptr()), _mm_load_ps(xq1.lanes.as_ptr()));
 
             {
                 let q0 = _mm256_loadu_si256(blk0.add(16 + half * 32) as *const __m256i);
@@ -3248,9 +3270,9 @@ unsafe fn vec_dot_q3_k_2row_vnni(w0: &[u8], w1: &[u8], x_q8: &[CpuQ8Block]) -> (
             let xv1 = _mm256_load_si256(xq1.qs.as_ptr() as *const __m256i);
             let xv2 = _mm256_load_si256(xq2.qs.as_ptr() as *const __m256i);
             let xv3 = _mm256_load_si256(xq3.qs.as_ptr() as *const __m256i);
-            let xd4 = _mm_setr_ps(xq0.d, xq1.d, xq2.d, xq3.d);
+            let xd4 = _mm_load_ps(xq0.lanes.as_ptr());
             let xd8 = _mm256_set_m128(xd4, xd4);
-            let xs4 = _mm256_mul_ps(four_f, _mm256_setr_ps(xq0.s0, xq1.s0, xq2.s0, xq3.s0, xq0.s1, xq1.s1, xq2.s1, xq3.s1));
+            let xs4 = _mm256_mul_ps(four_f, _mm256_set_m128(_mm_load_ps(xq2.lanes.as_ptr()), _mm_load_ps(xq1.lanes.as_ptr())));
 
             let mb0 = _mm256_set1_epi8(m_bit);
             let mb1 = _mm256_set1_epi8(m_bit.wrapping_shl(1));

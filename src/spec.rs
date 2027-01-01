@@ -43,6 +43,19 @@ pub fn propose_ngram(history: &[u32], n: usize, k: usize) -> Vec<u32> {
     Vec::new()
 }
 
+fn proposal_limit(k: usize, remaining: usize, batch: usize, capacity: usize) -> usize {
+    k.min(remaining.min(batch).min(capacity).saturating_sub(1))
+}
+
+#[test]
+fn proposals_leave_room_for_the_current_token() {
+    assert_eq!(proposal_limit(4, 5, 8, 5), 4);
+    assert_eq!(proposal_limit(4, 5, 8, 1), 0);
+    assert_eq!(proposal_limit(4, 5, 8, 2), 1);
+    assert_eq!(proposal_limit(4, 5, 1, 8), 0);
+    assert_eq!(proposal_limit(4, 0, 8, 8), 0);
+}
+
 /// Unified high-throughput generation loop supporting:
 /// - Standard autoregressive decode (with zero-copy GPU argmax fast path for greedy!)
 /// - N-Gram prompt/suffix speculative decoding (zero extra VRAM, works on ANY model!)
@@ -89,6 +102,10 @@ pub fn generate_incremental(
         return Err("Prompt tokenized to 0 tokens".into());
     }
 
+    let start = if reset_kv { 0 } else { target.kv.pos };
+    if max_new_tokens > 0 && prompt_tokens.len() >= target.kv.max_seq.saturating_sub(start) {
+        return Err("No room for a reply after the input tokens".into());
+    }
     if reset_kv {
         target.reset_cache()?;
         if let Some(d) = draft.as_deref_mut() {
@@ -172,7 +189,9 @@ pub fn generate_incremental(
 
     while generated.len() < max_new_tokens {
         let rem = max_new_tokens - generated.len();
-        if target.kv.pos + 2 >= target.kv.max_seq {
+        let space = target.kv.max_seq.saturating_sub(target.kv.pos + 1);
+        if space == 0 {
+            eprintln!("[context] Reply reached the configured context limit.");
             break;
         }
 
@@ -180,13 +199,13 @@ pub fn generate_incremental(
         let proposed: Vec<u32> = match spec_mode {
             SpecMode::None | SpecMode::Mtp { .. } | SpecMode::DFlash2 { .. } => Vec::new(),
             SpecMode::Ngram { n, k } => {
-                let cap = k.min(rem.saturating_sub(1)).min(target.scratch.max_batch.saturating_sub(1));
+                let cap = proposal_limit(k, rem, target.scratch.max_batch, space);
                 propose_ngram(history, n, cap)
             }
             SpecMode::Draft { k } => {
                 if let Some(d) = draft.as_deref_mut() {
                     let t_d = Instant::now();
-                    let cap = k.min(rem.saturating_sub(1)).min(target.scratch.max_batch.saturating_sub(1));
+                    let cap = proposal_limit(k, rem, target.scratch.max_batch, space);
                     let mut props = Vec::with_capacity(cap);
                     let mut d_stats = RunStats::default();
                     // Keep draft KV cache 100% synchronized with target KV cache (accounting for draft_kv_offset)!
@@ -343,7 +362,18 @@ pub fn generate_incremental(
                     break;
                 }
             } else {
-                target.rollback_kv(kv_before + accepted);
+                // A stop token is returned but has not itself been evaluated
+                // by ordinary decoding. Undo the uncommitted recurrent suffix.
+                if let Some(snap) = conv_snap {
+                    target.restore_conv_states(&snap)?;
+                    target.rollback_kv(kv_before);
+                    if accepted > 0 {
+                        let mut replay = RunStats::default();
+                        target.forward_tokens(&batch_in[..accepted], false, true, &mut replay)?;
+                    }
+                } else {
+                    target.rollback_kv(kv_before + accepted);
+                }
                 break;
             }
         }

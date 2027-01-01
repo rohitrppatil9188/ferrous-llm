@@ -456,6 +456,10 @@ fn load_f32_gpu(g: &GgufFile, name: &str, cuda: &CudaContext) -> Result<GpuBuf, 
 }
 
 impl DeepSeekModel {
+    pub(crate) fn expert_slots(&self) -> usize {
+        self.ram_cache.as_ref().map_or(0, RamExpertCache::capacity_slots)
+    }
+
     pub fn load(
         path: &str,
         cuda: Arc<CudaContext>,
@@ -700,7 +704,9 @@ impl DeepSeekModel {
         let (avail_ram, _total_ram) = get_system_ram_bytes();
 
         let (vram_cache, ram_cache, nvme_reader) = if total_moe_experts > 0 {
-            let vram_budget = if opts.force_cpu_only {
+            // No static expert preloader here. Keep MLA on the GPU and the
+            // routed experts on the same CPU path for each server request.
+            let vram_budget = if opts.force_cpu_only || opts.fixed_experts {
                 0
             } else if opts.vram_budget_mb > 0 {
                 let used_now = cuda.allocated_bytes();
@@ -709,7 +715,7 @@ impl DeepSeekModel {
             } else {
                 free_vram.saturating_sub(vram_reserve)
             };
-            let vc = VramExpertCache::new(
+            let vc = VramExpertCache::with_policy(
                 &cuda,
                 vram_budget,
                 max_gate_exp_bytes,
@@ -717,6 +723,7 @@ impl DeepSeekModel {
                 max_down_exp_bytes,
                 cfg.n_layers,
                 cfg.n_experts,
+                opts.elastic,
             )?;
 
             // Leave >= 2.0 GiB OS RAM headroom on 16 GB laptop!
@@ -727,12 +734,13 @@ impl DeepSeekModel {
             } else {
                 (max_safe_ram * 75 / 100).max(128 * 1024 * 1024)
             };
-            let rc = RamExpertCache::new(
+            let rc = RamExpertCache::with_policy(
                 ram_budget,
                 max_gate_exp_bytes,
                 max_up_exp_bytes,
                 max_down_exp_bytes,
                 total_moe_experts,
+                opts.elastic,
             )?;
             let nvme = DirectNvmeReader::open(Path::new(path), 0)?;
             (Some(vc), Some(rc), Some(nvme))
@@ -790,6 +798,20 @@ impl DeepSeekModel {
             peak_vram_bytes: used_vram,
             trunk_vram_bytes_per_step,
         })
+    }
+
+    pub(crate) fn cache_window(&mut self) -> crate::elastic::Window<'_> {
+        crate::elastic::Window {
+            device: self.k_caches.iter_mut().chain(self.v_caches.iter_mut().flatten()).collect(),
+            host: Vec::new(),
+            pool: self.vram_cache.as_mut(),
+            capacity: &mut self.max_seq,
+            pos: self.kv_pos,
+        }
+    }
+
+    pub(crate) fn cache_ram(&mut self) -> Option<&mut RamExpertCache> {
+        self.ram_cache.as_mut()
     }
 
     pub fn reset_cache(&mut self) -> Result<(), String> {
@@ -1536,6 +1558,7 @@ impl DeepSeekModel {
         let t_dec = Instant::now();
         for step in 1..max_tokens {
             if self.kv_pos + 1 >= self.max_seq {
+                eprintln!("[context] Reply reached the configured context limit.");
                 break;
             }
             let t_tok = Instant::now();
