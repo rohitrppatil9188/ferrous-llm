@@ -1,15 +1,37 @@
 # FerrousLLM
 
-[![Linux CI](https://github.com/rohitrppatil9188/ferrous-llm/actions/workflows/linux.yml/badge.svg?branch=main)](https://github.com/rohitrppatil9188/ferrous-llm/actions/workflows/linux.yml) · [Download v0.5.0](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.5.0) · [Coding clients](docs/coding-clients.md) · [Roadmap](ROADMAP.md)
+**A custom, from-scratch Rust AI engine built to run huge local LLMs fast on normal low-VRAM laptops (4 GB–8 GB GPU) on Windows & Linux.**
 
-**Run a local GGUF model on a Windows or Linux x86-64 machine with an NVIDIA GPU.** FerrousLLM uses custom CUDA kernels, Rust CPU code and direct SSD reads. It can keep frequently used parts of a mixture-of-experts model in GPU memory and RAM while reading the rest from disk. The engine builds into one executable with zero external Rust crates.
+We ran **Qwen4-35B (50.95 GB)** on a laptop with **4 GB of VRAM and 16 GB of RAM**. FerrousLLM keeps frequently used experts in GPU memory and system RAM, then reads the rest from the NVMe SSD as needed.
+
+On that same RTX 3050 laptop, FerrousLLM generated tokens **2.78× as fast as Ollama** with LFM2.5-8B-A1B Q6_K. Our [six-prompt benchmark](BENCHMARKS_V2.md) measured **33.64 tokens/s** for FerrousLLM, **12.10** for Ollama v0.40.14 and **31.13–35.30** across tuned `llama.cpp` runs at 1,024 tokens of context.
+
+**Pure Rust, zero external crates and custom NVIDIA CUDA kernels.** The 3.88 MB Windows executable supports [13 model architectures and 23 GGUF formats](#supported-model-architectures--quantizations). Bring a supported NVIDIA driver and a model file. No Python, PyTorch, Ollama, `llama.cpp` or CUDA Toolkit required.
+
+[![Linux CI](https://github.com/rohitrppatil9188/ferrous-llm/actions/workflows/linux.yml/badge.svg?branch=main)](https://github.com/rohitrppatil9188/ferrous-llm/actions/workflows/linux.yml) · [Download v0.5.0](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.5.0) · [Coding clients](docs/coding-clients.md) · [Roadmap](ROADMAP.md)
 
 ## New in v0.5.0
 
-- **Keep one model loaded.** Use `serve` for streaming chat, raw completions, stateless OpenAI Responses and Anthropic Messages. A bounded queue protects the single inference worker. [See the API examples](#serve-a-model-locally).
-- **Use your own coding client.** [Configure OpenCode](docs/coding-clients.md#opencode-2) with a text-only `localchat` agent and a `localbuild` agent that asks for permission. The model requests a tool, the client approves and runs it, and the result goes back to the model. The guide also covers experimental Codex, Claude Code and Hermes setups.
-- **Grow the conversation cache as you go.** [Adaptive inference](docs/adaptive-inference.md) lets supported models start small and make room for more history when needed. The default remains 2,048 tokens. LFM2 and Qwen3 can reach 65,536 if the model and available memory allow it.
-- **Check Linux changes automatically.** [GitHub Actions](https://github.com/rohitrppatil9188/ferrous-llm/actions/workflows/linux.yml) builds the engine, compiles four CUDA modules and runs CPU tests on Ubuntu. Testing generation still requires an NVIDIA GPU.
+**Load a model once and use it from your own apps and coding tools.** Start `ferrous-llm serve` and point an OpenAI-compatible client at `http://127.0.0.1:8080/v1`. You can still use `chat`, `run` and `bench` directly in the terminal.
+
+### Local API and tool calling
+
+- **Stream replies.** Use OpenAI-compatible Chat Completions, raw Completions or stateless Responses. The server also supports Anthropic Messages and token counting. Send the conversation history with each request. [See the supported endpoints and limits](docs/coding-clients.md#routes).
+- **Choose how OpenCode works.** The [OpenCode configuration](docs/coding-clients.md#opencode-2) adds two agents without changing OpenCode's source. Use `localchat` for text or `localbuild` for coding. When the model requests a file edit or terminal command, OpenCode asks for permission, performs the approved action and sends the result back. FerrousLLM never runs the command itself.
+- **Connect other clients.** The [client guide](docs/coding-clients.md#choose-a-client) includes experimental setups for Codex, Claude Code and Hermes. Tool use depends on the checkpoint. Hosted tools, stored Responses, images and WebSockets are outside the supported API subset.
+
+### Longer conversations on limited memory
+
+- **Grow the cache as the conversation grows.** With `--adaptive`, LFM2.5 8B starts with 12 MiB of attention cache for 1,024 positions. A 32K conversation can grow to 384 MiB, leaving more GPU space for experts while the chat is short. The server defaults to 2,048 tokens. LFM2 and Qwen3 support up to 65,536 when the model and memory allow it.
+- **Reuse work on follow-ups.** The server can reuse an exact matching prefix when the model state permits it. In the [32K release check](PROJECT_STATE.md#v050-release-verification), it reused **2,036 of 2,062 input tokens** on the follow-up. Add `--batch-prefill` to process new text in blocks. Batching and adaptive placement can change the output.
+- **Handle busy periods and interruptions.** One worker generates at a time. A bounded queue limits waiting requests. Disconnecting cancels generation and clears interrupted state. The optional Windows `--thermal-guard` pauses work when the GPU gets hot.
+- **Try optional optimizations.** Expert lookahead, spare RAM copies and speculative decoding for eligible dense models are off by default. Their benefits depend on the model and hardware. [See how each experiment works](docs/adaptive-inference.md#experimental-switches).
+
+### What we verified
+
+On Windows, **84 tests passed in each of the debug and release builds**. We tested the OpenAI and Anthropic Python clients with LFM2.5 1.2B. With LFM2.5 8B in OpenCode, `localchat` answered a math question and `localbuild` created a file containing exactly `TULIP`. We checked the file contents separately.
+
+[Linux CI](https://github.com/rohitrppatil9188/ferrous-llm/actions/workflows/linux.yml) runs on GitHub for pull requests targeting `main` and pushes to `main` or release branches. The [v0.5.0 run](https://github.com/rohitrppatil9188/ferrous-llm/actions/runs/53164154371) built the server, checked all four CUDA modules and passed **65 CPU tests**. Live Linux inference still needs an NVIDIA GPU.
 
 ### Start a local server on Windows
 
