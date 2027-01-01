@@ -164,7 +164,7 @@ We never claim support for an architecture or quantization until a real GGUF is 
 +-----------------------------------^-----------------------------------+
                                     | Async PCIe Swap-Demote (0 stalls)
 +-----------------------------------v-----------------------------------+
-|  Tier 1 — Bounded System RAM Cache (AVX-512 VNNI / AVX2 on CPU)       |
+|  Tier 1 — Bounded RAM Cache (AVX-512 VNNI / AVX-VNNI / AVX2 on CPU)   |
 |  • Auto-sized to preserve OS RAM headroom (zero swap thrashing!)      |
 |  • 4K-aligned slabs act as zero-copy Direct I/O targets               |
 +-----------------------------------^-----------------------------------+
@@ -176,6 +176,10 @@ We never claim support for an architecture or quantization until a real GGUF is 
 |  • Qwen4's 21.8 GB Engram streams directly from SSD (0 MiB RAM/VRAM!) |
 +-----------------------------------------------------------------------+
 ```
+
+On x86-64, the CPU uses AVX-VNNI for `Q8_0` and `Q6_K` rows when AVX2 and
+AVX-VNNI are available but the AVX-512 VNNI kernels are not. Detection is
+automatic; no CPU-specific build flags are needed.
 
 ### Architecture & Engineering Docs
 - **[ROADMAP.md](ROADMAP.md)** — **Public 6-Part Roadmap**, shipped milestones, and upcoming engineering tracks
