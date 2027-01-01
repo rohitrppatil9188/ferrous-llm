@@ -1691,7 +1691,9 @@ impl LlmModel {
             let live_free = cuda.mem_info().map(|(f, _)| f.saturating_sub(180 * 1024 * 1024)).unwrap_or(usize::MAX);
             let rem_vram = if opts.fixed_experts && !opts.preload { 0 }
                 else { vram_budget.saturating_sub(used_vram).min(live_free) };
-            let mut vc = VramExpertCache::with_policy(&cuda, rem_vram, gb, ub, db, cfg.n_layers, cfg.n_experts, opts.elastic)?;
+            let mut vc = VramExpertCache::with_policy(
+                &cuda, rem_vram, gb, ub, db, cfg.n_layers, cfg.n_experts, total_experts_in_model, opts.elastic,
+            )?;
             vc.fixed_placement = opts.fixed_experts;
 
             // Tier 1 RAM LRU Expert Cache: fixed budget, zero OOM!

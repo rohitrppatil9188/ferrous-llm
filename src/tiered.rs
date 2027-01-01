@@ -1007,19 +1007,20 @@ impl VramExpertCache {
         n_layers: usize,
         n_experts: usize,
     ) -> Result<Self, String> {
-        Self::with_policy(ctx, budget_vram_bytes, gate_bytes, up_bytes, down_bytes, n_layers, n_experts, false)
+        Self::with_policy(ctx, budget_vram_bytes, gate_bytes, up_bytes, down_bytes,
+            n_layers, n_experts, n_layers * n_experts, false)
     }
 
     pub fn with_policy(
         ctx: &CudaContext, budget_vram_bytes: usize, gate_bytes: usize, up_bytes: usize,
-        down_bytes: usize, n_layers: usize, n_experts: usize, elastic: bool,
+        down_bytes: usize, n_layers: usize, n_experts: usize, routed_experts: usize, elastic: bool,
     ) -> Result<Self, String> {
         let g_aligned = ((gate_bytes + 255) / 256) * 256;
         let u_aligned = ((up_bytes + 255) / 256) * 256;
         let d_aligned = ((down_bytes + 255) / 256) * 256;
         let slot_bytes = g_aligned + u_aligned + d_aligned;
-        let max_experts = n_layers * n_experts;
-        let mut num_slots = (budget_vram_bytes / slot_bytes.max(1)).min(max_experts);
+        // Dense layers have no weights to preload, but hit_counts uses original layer IDs.
+        let mut num_slots = (budget_vram_bytes / slot_bytes.max(1)).min(routed_experts);
         let requested = num_slots;
         if elastic { num_slots = 0; }
         let mut pool_bytes = num_slots * slot_bytes;

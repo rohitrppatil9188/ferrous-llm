@@ -1083,6 +1083,7 @@ impl Qwen4Model {
         let live_free = cuda.mem_info().map(|(f, _)| f.saturating_sub(64 * 1024 * 1024 + graph_reserve)).unwrap_or(usize::MAX);
         let rem_vram = if opts.fixed_experts && !opts.preload { 0 }
             else { vram_budget.saturating_sub(used_vram).min(live_free) };
+        let total_exps = cfg.n_layers * cfg.n_experts;
         let vram_exp_cache = VramExpertCache::with_policy(
             &cuda,
             rem_vram,
@@ -1091,9 +1092,9 @@ impl Qwen4Model {
             max_d_bytes,
             cfg.n_layers,
             cfg.n_experts,
+            total_exps,
             opts.elastic,
         )?;
-        let total_exps = cfg.n_layers * cfg.n_experts;
         let main_ram_budget = ram_budget.saturating_sub(mtp_ram_reserved).max(512 * 1024 * 1024);
         let ram_exp_cache = RamExpertCache::with_policy(
             main_ram_budget,

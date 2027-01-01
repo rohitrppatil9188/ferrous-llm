@@ -346,7 +346,7 @@ mod policy_tests {
             eprintln!("CUDA unavailable");
             return;
         };
-        let mut gpu = VramExpertCache::with_policy(&ctx, 768, 256, 256, 256, 1, 32, true).unwrap();
+        let mut gpu = VramExpertCache::with_policy(&ctx, 768, 256, 256, 256, 1, 32, 32, true).unwrap();
         let mut ram = RamExpertCache::with_policy(32 * SLOT, 256, 256, 256, 32, true).unwrap();
         let k = |expert| ExpertKey { layer: 0, expert };
         gpu.preload_slot(&ctx, k(0), &[7; 256], &[8; 256], &[9; 256], 1)
@@ -383,12 +383,38 @@ mod policy_tests {
 mod tests {
     use super::*;
     #[test]
+    fn cuda_mixed_layers_cap_slots_without_renumbering_experts() {
+        let Ok(ctx) = CudaContext::new(0) else {
+            eprintln!("CUDA unavailable");
+            return;
+        };
+        // Layers 0 and 1 are dense. The last routed layer still has ID 23.
+        let last = ExpertKey { layer: 23, expert: 31 };
+        for elastic in [false, true] {
+            let mut c = VramExpertCache::with_policy(
+                &ctx, 24 * 32 * 768, 256, 256, 256, 24, 32, 22 * 32, elastic,
+            ).unwrap();
+            assert_eq!(c.num_slots, 22 * 32);
+            assert_eq!(c.pool_bytes, 22 * 32 * 768);
+            assert!(c.preload_slot(&ctx, last, &[1; 256], &[2; 256], &[3; 256], 1).unwrap());
+            c.begin_step(&ctx).unwrap();
+            assert_eq!(c.record_hit(last), 2);
+            if elastic {
+                c.release(&ctx, 1).unwrap();
+                c.restore(&ctx, 24 * 32 * 768);
+                assert_eq!(c.num_slots, 22 * 32);
+            }
+            c.free_with(&ctx);
+        }
+    }
+
+    #[test]
     fn cuda_elastic_gpu_eviction_and_regrowth() {
         let Ok(ctx) = CudaContext::new(0) else {
             eprintln!("CUDA unavailable");
             return;
         };
-        let mut c = VramExpertCache::with_policy(&ctx, 4 * 768, 256, 256, 256, 1, 5, true).unwrap();
+        let mut c = VramExpertCache::with_policy(&ctx, 4 * 768, 256, 256, 256, 1, 5, 5, true).unwrap();
         let k = ExpertKey {
             layer: 0,
             expert: 0,
